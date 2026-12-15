@@ -1,0 +1,121 @@
+import os
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+import tts_orchestrator as tts
+from translate_core import is_blocked_path, translate
+
+TA = "எனக்கு தலைவலி இருக்கிறது."
+
+
+def make_router(**kw):
+    return tts.TTSFailoverRouter(api_keys=kw.pop("api_keys", None), cache_dir=kw.pop("cache_dir", None), **kw)
+
+
+class Fake:
+    def __init__(self, name, audio=None):
+        self.name, self.audio, self.calls = name, audio, 0
+
+    def synthesize(self, text, lang):
+        self.calls += 1
+        if self.audio is None:
+            raise RuntimeError("down")
+        return self.audio
+
+
+class TtsTests(unittest.TestCase):
+    def setUp(self):
+        self.env = mock.patch.dict(os.environ, {"SARVAM_API_KEY": "", "INDICF5_URL": ""})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+
+    def test_all_engines_fail_returns_503_no_audio(self):
+        r = make_router()
+        r.fallbacks = [Fake("google_translate_tts"), Fake("os_voice")]
+        res = r.route_symptom_to_speech(TA, "kavya", "ta")
+        self.assertFalse(res["success"])
+        self.assertEqual(res["status_code"], 503)
+        self.assertNotIn("audio_bytes", res)
+        status, body, _ = tts.build_http_response(res)
+        self.assertEqual(status, 503)
+        self.assertFalse(body["success"])
+
+    def test_no_beep_generator_left(self):
+        self.assertFalse(hasattr(tts, "Tier2IndicF5HotStandby"))
+        self.assertNotIn("_generate_fallback_audio_wav", open(tts.__file__, encoding="utf-8").read())
+
+    def test_cache_hit_marks_cached_and_source_engine(self):
+        r = make_router()
+        g = Fake("google_translate_tts", b"ID3" + b"x" * 200)
+        r.fallbacks = [g]
+        first = r.route_symptom_to_speech(TA, "kavya", "ta")
+        self.assertTrue(first["success"])
+        self.assertEqual(first["engine"], "google_translate_tts")
+        self.assertFalse(first["cached"])
+        self.assertFalse(first["speaker_applied"])
+        second = r.route_symptom_to_speech(TA, "vijay", "ta")  # speaker irrelevant for google: same cache entry
+        self.assertTrue(second["cached"])
+        self.assertEqual(second["engine"], "cache")
+        self.assertEqual(second["source_engine"], "google_translate_tts")
+        self.assertEqual(g.calls, 1)
+
+    def test_sarvam_speaker_applied_and_cache_keyed_by_it(self):
+        r = make_router(api_keys=["k"])
+        with mock.patch.object(r.tier1_engine, "synthesize", return_value=(b"RIFF" + b"0" * 100, 10.0)) as m:
+            a = r.route_symptom_to_speech(TA, "vijay", "ta")
+            b = r.route_symptom_to_speech(TA, "kavya", "ta")
+            c = r.route_symptom_to_speech(TA, "vijay", "ta")
+        self.assertEqual(a["engine"], "sarvam")
+        self.assertTrue(a["speaker_applied"])
+        self.assertEqual(m.call_args_list[0].args[2], "vijay")
+        self.assertEqual(m.call_count, 2)
+        self.assertFalse(b["cached"])
+        self.assertTrue(c["cached"])
+        self.assertEqual(c["source_engine"], "sarvam")
+
+    def test_speaker_normalisation(self):
+        self.assertEqual(tts.normalize_speaker("Meera"), "kavya")
+        self.assertEqual(tts.normalize_speaker(" VIJAY "), "vijay")
+        self.assertEqual(tts.normalize_speaker("nobody"), "kavya")
+        self.assertEqual(tts.normalize_speaker(None), "kavya")
+
+    def test_indicf5_only_when_configured(self):
+        self.assertFalse(any(e.name == "indicf5_local" for e in make_router().fallbacks))
+        self.assertTrue(any(e.name == "indicf5_local" for e in make_router(local_indicf5_url="http://x").fallbacks))
+
+    def test_disk_cache_roundtrip_and_readonly(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"TTS_CACHE_WRITE": "1"}):
+            c = tts.DeterministicAudioCache(disk_dir=d)
+            c.put("t", "ta", "default", b"ID3" + b"1" * 50, "google_translate_tts")
+            c2 = tts.DeterministicAudioCache(disk_dir=d)
+            self.assertEqual(c2.get("t", "ta", "default")[1], "google_translate_tts")
+            with mock.patch("builtins.open", side_effect=OSError("read-only")):
+                c.put("u", "ta", "default", b"ID3" + b"2" * 50, "x")  # must not raise
+
+    def test_translate_failure_is_honest(self):
+        with mock.patch("urllib.request.urlopen", side_effect=OSError("offline")):
+            _, body = translate("some unmapped sentence", "en", "ta")
+        self.assertEqual(body, {"success": False, "translatedText": "", "model": "mymemory"})
+        _, hit = translate("Do you have fever?")
+        self.assertEqual(hit["model"], "clinical_map")
+
+
+class PathGuardTests(unittest.TestCase):
+    def test_blocked(self):
+        for p in ["/.env", "/%2eenv", "/%252eenv", "/.git/config", "/server.py", "/api/../.env",
+                  "/\\.env", "/js/..%5c.env", "/__pycache__/x.pyc", "/tts_orchestrator.py?x=1", "/server.py."]:
+            self.assertTrue(is_blocked_path(p), p)
+
+    def test_allowed(self):
+        for p in ["/index.html", "/vendor/mediapipe/wasm/vision_wasm_internal.wasm", "/js/app.js", "/"]:
+            self.assertFalse(is_blocked_path(p), p)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,6 @@
 // Doctor Clinical Questions, Examination Commands & Prescription Templates
-// Bilingual: Tamil (தமிழ்) & English with TSL Sequence Chains
+// Bilingual: Tamil (தமிழ்) & English. tslChain holds only signs that have an avatar animation AND appear in the sentence (empty = none).
+// quick:true marks the few questions shown as one-tap buttons.
 
 export const DOCTOR_PRESETS = [
   {
@@ -8,17 +9,23 @@ export const DOCTOR_PRESETS = [
     items: [
       {
         id: 'q_where_hurt',
+        quick: true,
+        quickTa: 'எங்கே வலிக்கிறது?',
+        quickEn: 'Where does it hurt?',
         textTa: 'உங்களுக்கு எங்கே வலிக்கிறது? கையை வைத்து காட்டுங்கள்.',
         textEn: 'Where does it hurt? Please point to the location.',
-        tslChain: ['where_is_pain', 'stomach_pain'],
+        tslChain: ['where_is_pain'],
         audioTa: 'உங்களுக்கு எங்கே வலிக்கிறது? கையை வைத்து காட்டுங்கள்.',
         audioEn: 'Where does it hurt? Please point to the exact location on your body.'
       },
       {
         id: 'q_how_many_days',
+        quick: true,
+        quickTa: 'எத்தனை நாட்களாக?',
+        quickEn: 'For how many days?',
         textTa: 'இந்த வலி அல்லது காய்ச்சல் எத்தனை நாட்களாக உள்ளது?',
         textEn: 'How many days have you had this pain or fever?',
-        tslChain: ['fever', 'morning_afternoon_night'],
+        tslChain: ['how_many_days', 'fever'],
         audioTa: 'இந்த வலி அல்லது காய்ச்சல் எத்தனை நாட்களாக உள்ளது?',
         audioEn: 'For how many days have you been experiencing this symptom?'
       },
@@ -26,7 +33,7 @@ export const DOCTOR_PRESETS = [
         id: 'q_severity',
         textTa: 'வலி லேசாக உள்ளதா அல்லது தாங்க முடியாத அளவுக்கு அதிகமாக உள்ளதா?',
         textEn: 'Is the pain mild or very severe / unbearable?',
-        tslChain: ['severe_pain', 'where_is_pain'],
+        tslChain: [],
         audioTa: 'வலி லேசாக உள்ளதா அல்லது தாங்க முடியாத அளவுக்கு அதிகமாக உள்ளதா?',
         audioEn: 'Is the pain mild, moderate, or extremely severe?'
       },
@@ -34,7 +41,7 @@ export const DOCTOR_PRESETS = [
         id: 'q_food_intake',
         textTa: 'உணவு சரியாக சாப்பிடுகிறீர்களா? வாந்தி ஏதும் வருகிறதா?',
         textEn: 'Are you eating food normally? Any vomiting sensation?',
-        tslChain: ['after_food', 'vomiting'],
+        tslChain: ['vomiting'],
         audioTa: 'உணவு சரியாக சாப்பிடுகிறீர்களா? வாந்தி ஏதும் வருகிறதா?',
         audioEn: 'Are you able to eat food normally, or do you feel nauseous and vomit?'
       },
@@ -42,7 +49,7 @@ export const DOCTOR_PRESETS = [
         id: 'q_diabetes_bp',
         textTa: 'உங்களுக்கு சர்க்கரை நோய் அல்லது ரத்த அழுத்தம் உள்ளதா?',
         textEn: 'Do you have a prior history of Diabetes or High BP?',
-        tslChain: ['diabetes', 'blood_pressure'],
+        tslChain: [],
         audioTa: 'உங்களுக்கு சர்க்கரை நோய் அல்லது ரத்த அழுத்தம் உள்ளதா?',
         audioEn: 'Do you have any known medical history of Diabetes or Blood Pressure?'
       }
@@ -54,6 +61,9 @@ export const DOCTOR_PRESETS = [
     items: [
       {
         id: 'cmd_breathe',
+        quick: true,
+        quickTa: 'ஆழமாக மூச்சு விடுங்கள்',
+        quickEn: 'Take a deep breath',
         textTa: 'மூச்சை நன்றாக ஆழமாக உள்ளே இழுத்து மெதுவாக வெளியே விடுங்கள்.',
         textEn: 'Please take a deep breath in through your nose and exhale slowly.',
         tslChain: ['breathe_deeply'],
@@ -72,7 +82,7 @@ export const DOCTOR_PRESETS = [
         id: 'cmd_bp_check',
         textTa: 'உங்கள் கையை நேராக நீட்டுங்கள், ரத்த அழுத்தத்தை (BP) பரிசோதிக்க போகிறேன்.',
         textEn: 'Please keep your arm straight, I am going to check your blood pressure.',
-        tslChain: ['blood_pressure'],
+        tslChain: [],
         audioTa: 'உங்கள் கையை நேராக நீட்டுங்கள், ரத்த அழுத்தத்தை பரிசோதிக்க போகிறேன்.',
         audioEn: 'Please stretch out your left arm so I can measure your blood pressure.'
       },
@@ -92,9 +102,12 @@ export const DOCTOR_PRESETS = [
     items: [
       {
         id: 'rx_after_food',
+        quick: true,
+        quickTa: 'உணவுக்குப் பின் மாத்திரை',
+        quickEn: 'Tablet after food',
         textTa: 'இந்த மாத்திரையை காலை மற்றும் இரவு உணவு உண்ட பிறகு 1 மாத்திரை சாப்பிடவும்.',
         textEn: 'Take 1 tablet after food in the morning and night for 3 days.',
-        tslChain: ['after_food', 'medicine_tablet', 'morning_afternoon_night'],
+        tslChain: ['medicine_tablet', 'after_food', 'morning_afternoon_night'],
         audioTa: 'இந்த மாத்திரையை காலை மற்றும் இரவு உணவு உண்ட பிறகு ஒரு மாத்திரை சாப்பிடவும்.',
         audioEn: 'Take one tablet after breakfast and one after dinner.'
       },
@@ -102,7 +115,7 @@ export const DOCTOR_PRESETS = [
         id: 'rx_before_food',
         textTa: 'இந்த மாத்திரையை காலையில் எழுந்தவுடன் வெறும் வயிற்றில் சாப்பிட வேண்டும்.',
         textEn: 'Take this capsule in the morning on an empty stomach before food.',
-        tslChain: ['before_food', 'medicine_tablet'],
+        tslChain: ['medicine_tablet', 'before_food'],
         audioTa: 'இந்த மாத்திரையை காலையில் எழுந்தவுடன் வெறும் வயிற்றில் சாப்பிட வேண்டும்.',
         audioEn: 'Take this medicine first thing in the morning before eating breakfast.'
       },

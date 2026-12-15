@@ -1,5 +1,5 @@
 // Bilingual Speech Audio Service (Tamil தமிழ் & English)
-// Features Multi-Tiered Synthesis: Web Audio API Zero-Latency Buffer Player + Server HA TTS (/api/tts/synthesize) + Web Speech API
+// Server TTS (/api/tts/synthesize) played through Web Audio, then browser Web Speech when the server returns 503.
 // Guaranteed Zero-Overlap Single-Stream Audio Engine with Monotonic Session Tokens
 
 export class SpeechAudioService {
@@ -13,13 +13,9 @@ export class SpeechAudioService {
     this.speechPitch = 1.0;
     this.languageMode = 'both'; // 'ta' (Tamil only), 'en' (English only), 'both' (Bilingual)
     this.audioElement = new Audio(); // Fallback streaming audio
-    this.sarvamService = null; // Sarvam AI Bulbul Indic TTS integration
-
-    // Live Audio Waveform Visualizer
-    this.waveformCanvas = null;
-    this.waveformCtx = null;
-    this.wavePhase = 0;
-    this.isAudioActive = false;
+    this.speaker = 'kavya'; // sent to /api/tts/synthesize; server reports speaker_applied
+    this.lastSpeech = null; // { engine, ms, cached } of the most recent utterance
+    this.speechInfoListeners = [];
 
     // Web Audio API Engine & Strict Session Generation Counter (Prevents All Audio Overlaps)
     this.audioCtx = null;
@@ -40,48 +36,6 @@ export class SpeechAudioService {
     ['click', 'touchstart', 'keydown', 'pointerdown'].forEach(evt => {
       document.addEventListener(evt, userUnlocker, { passive: true });
     });
-  }
-
-  // Waveform Visualizer Engine
-  initWaveform(canvasElement) {
-    if (!canvasElement) return;
-    this.waveformCanvas = canvasElement;
-    this.waveformCtx = canvasElement.getContext('2d');
-    this.renderWaveformLoop();
-  }
-
-  setAudioActive(active) {
-    this.isAudioActive = active;
-  }
-
-  renderWaveformLoop() {
-    if (!this.waveformCanvas || !this.waveformCtx) return;
-    const ctx = this.waveformCtx;
-    const w = this.waveformCanvas.width;
-    const h = this.waveformCanvas.height;
-
-    ctx.clearRect(0, 0, w, h);
-
-    const isActive = this.isAudioActive || this.isListening;
-    ctx.lineWidth = isActive ? 2.2 : 1.2;
-    ctx.strokeStyle = isActive ? '#38bdf8' : 'rgba(56, 189, 248, 0.3)';
-    ctx.shadowBlur = isActive ? 8 : 0;
-    ctx.shadowColor = '#38bdf8';
-
-    ctx.beginPath();
-    const midY = h / 2;
-    const points = 24;
-    for (let i = 0; i <= points; i++) {
-      const x = (i / points) * w;
-      const amp = isActive ? (h * 0.4 * Math.sin(this.wavePhase * 2 + i * 0.45)) : 1.5;
-      const y = midY + Math.sin((i / points) * Math.PI * 3 + this.wavePhase) * amp;
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
-
-    this.wavePhase += isActive ? 0.22 : 0.03;
-    requestAnimationFrame(() => this.renderWaveformLoop());
   }
 
   initVoices() {
@@ -126,8 +80,20 @@ export class SpeechAudioService {
     }
   }
 
-  setSarvamService(sarvamService) {
-    this.sarvamService = sarvamService;
+  setSpeaker(id) {
+    if (typeof id === 'string' && id.trim()) this.speaker = id.trim().toLowerCase();
+  }
+
+  // cb({ engine: 'sarvam'|'google_translate_tts'|'indicf5_local'|'os_voice'|'cache'|'browser'|'none', ms, cached })
+  onSpeechInfo(cb) {
+    if (typeof cb === 'function') this.speechInfoListeners.push(cb);
+  }
+
+  _reportSpeech(engine, t0, cached = false) {
+    this.lastSpeech = { engine, ms: Math.round(performance.now() - t0), cached: !!cached };
+    this.speechInfoListeners.forEach((cb) => {
+      try { cb(this.lastSpeech); } catch (e) { console.warn('[SpeechAudioService] onSpeechInfo listener failed:', e); }
+    });
   }
 
   // Ensure AudioContext is instantiated and running (Audio Autoplay Policy Unblocker)
@@ -213,7 +179,6 @@ export class SpeechAudioService {
       } catch (e) {}
     }
 
-    this.setAudioActive(false);
   }
 
   /**
@@ -234,13 +199,11 @@ export class SpeechAudioService {
 
     this.unlockAudio();
     this.stopAudio(false); // Silence previous audio without bumping current session
-    this.setAudioActive(true);
 
     let finished = false;
     const finish = () => {
       if (!finished) {
         finished = true;
-        this.setAudioActive(false);
         if (session && session !== this.activeSessionId) {
           return; // Superseded by a newer session, do not trigger chained callbacks!
         }
@@ -361,230 +324,98 @@ export class SpeechAudioService {
     return this.playAudioBufferOrUri(uri, onEndCallback);
   }
 
-  // Speak authentic Tamil text using HA Tiered Synthesis Engine
-  async speakTamilText(tamilSentence, onEndCallback = null, session = null) {
-    if (this.isMuted || !tamilSentence) {
-      if (onEndCallback) onEndCallback();
-      return;
-    }
-
-    const mySession = session || ++this.activeSessionId;
-    this.unlockAudio();
-    this.stopAudio(false);
-
-    // Normalize and sanitize text
-    let cleanSentence = (tamilSentence || '')
-      .replace(/<[^>]*>/g, '')
-      .replace(/[<>]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    if (cleanSentence.length > 490) {
-      cleanSentence = cleanSentence.substring(0, 490);
-    }
-
-    if (!cleanSentence) {
-      if (onEndCallback) onEndCallback();
-      return;
-    }
-
-    // 1. Primary Engine: High-Availability Failover Router (/api/tts/synthesize)
-    try {
-      const resp = await fetch('/api/tts/synthesize', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: cleanSentence,
-          lang: 'ta',
-          speaker: this.sarvamService?.voiceSpeaker || 'kavya'
-        })
-      });
-
-      if (mySession !== this.activeSessionId) {
-        return; // Superseded by newer click during fetch
-      }
-
-      if (resp.ok) {
-        const data = await resp.json();
-        if (data && (data.audio_base64 || data.audio_data_uri)) {
-          const payload = data.audio_base64 || data.audio_data_uri;
-          const played = await this.playAudioBufferOrUri(payload, onEndCallback, mySession);
-          if (played) return;
-        }
-      }
-    } catch (apiErr) {
-      console.warn('[SpeechAudioService] Server TTS synthesize error:', apiErr);
-    }
-
-    if (mySession !== this.activeSessionId) {
-      return;
-    }
-
-    // 2. Secondary Engine: Native Web Speech API
-    this.speakFallbackTamil(cleanSentence, onEndCallback, mySession);
+  _cleanText(text) {
+    const clean = (text || '').replace(/<[^>]*>/g, '').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim();
+    if (clean.length <= 490) return clean;
+    const head = clean.slice(0, 490);
+    if (clean[490] === ' ') return head;
+    const lastSpace = head.lastIndexOf(' ');
+    return lastSpace > 0 ? head.slice(0, lastSpace) : head; // never cut mid-word
   }
 
-  // Web Speech Fallback for Tamil
-  speakFallbackTamil(cleanSentence, onEndCallback = null, session = null) {
-    if (session && session !== this.activeSessionId) return;
-
-    if (window.speechSynthesis) {
-      try {
-        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-        const utterance = new SpeechSynthesisUtterance(cleanSentence);
-        utterance.lang = 'ta-IN';
-        utterance.rate = 0.90;
-
-        const voices = window.speechSynthesis.getVoices();
-        const tamilVoice = voices.find(v => {
-          const l = (v.lang || '').toLowerCase();
-          const n = (v.name || '').toLowerCase();
-          return l.includes('ta') || l.includes('ta-in') || l.includes('ta_in') || n.includes('tamil') || n.includes('தமிழ்');
-        });
-
-        if (tamilVoice) {
-          utterance.voice = tamilVoice;
-        }
-
-        this.setAudioActive(true);
-        let finished = false;
-        utterance.onend = () => {
-          this.setAudioActive(false);
-          if (!finished) {
-            finished = true;
-            if (session && session !== this.activeSessionId) return;
-            if (onEndCallback) onEndCallback();
-          }
-        };
-        utterance.onerror = () => {
-          this.setAudioActive(false);
-          if (!finished) {
-            finished = true;
-            if (session && session !== this.activeSessionId) return;
-            if (onEndCallback) onEndCallback();
-          }
-        };
-        window.speechSynthesis.speak(utterance);
-        return;
-      } catch (e) {
-        console.warn('[SpeechAudioService] Web Speech Tamil error:', e);
-      }
-    }
-    if (onEndCallback) onEndCallback();
-  }
-
-  // Speak natural Tamil voice audio
-  speakTamil(text, onEndCallback = null) {
-    return this.speakTamilText(text, onEndCallback);
-  }
-
-  // Speak English with dual engine redundancy (Server HA Synthesizer + Native SpeechSynthesis Fallback)
-  async speakEnglish(text, onEndCallback = null, session = null) {
+  // One path for both languages: server TTS, then browser voice on 503/failure.
+  async _speak(text, lang, onEndCallback = null, session = null) {
     if (this.isMuted || !text) {
       if (onEndCallback) onEndCallback();
       return;
     }
-
     const mySession = session || ++this.activeSessionId;
     this.unlockAudio();
     this.stopAudio(false);
 
-    let cleanText = (text || '')
-      .replace(/<[^>]*>/g, '')
-      .replace(/[<>]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    if (!cleanText) {
+    const clean = this._cleanText(text);
+    if (!clean) {
       if (onEndCallback) onEndCallback();
       return;
     }
 
-    // 1. Primary: Server HA Synthesizer Endpoint (/api/tts/synthesize with lang='en')
+    const t0 = performance.now();
     try {
       const resp = await fetch('/api/tts/synthesize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          text: cleanText,
-          lang: 'en',
-          speaker: 'samantha'
-        })
+        body: JSON.stringify({ text: clean, lang, speaker: this.speaker })
       });
-
-      if (mySession !== this.activeSessionId) {
-        return; // Superseded by newer click
-      }
-
+      if (mySession !== this.activeSessionId) return; // superseded during fetch
       if (resp.ok) {
         const data = await resp.json();
-        if (data && (data.audio_base64 || data.audio_data_uri)) {
-          const payload = data.audio_base64 || data.audio_data_uri;
-          const played = await this.playAudioBufferOrUri(payload, onEndCallback, mySession);
-          if (played) return;
+        const payload = data && (data.audio_base64 || data.audio_data_uri);
+        if (payload && await this.playAudioBufferOrUri(payload, onEndCallback, mySession)) {
+          this._reportSpeech(data.engine, t0, data.cached);
+          return;
         }
-      }
+      } // 503 = no server voice: fall through to the browser voice
     } catch (apiErr) {
-      console.warn('[SpeechAudioService] English server TTS synthesize error:', apiErr);
+      console.warn('[SpeechAudioService] Server TTS error:', apiErr);
     }
-
-    if (mySession !== this.activeSessionId) {
-      return;
-    }
-
-    // 2. Secondary: Native SpeechSynthesis Utterance
-    this.speakFallbackEnglish(cleanText, onEndCallback, mySession);
+    if (mySession !== this.activeSessionId) return;
+    this._speakBrowser(clean, lang, onEndCallback, mySession, t0);
   }
 
-  // Web Speech Fallback for English
-  speakFallbackEnglish(cleanText, onEndCallback = null, session = null) {
-    if (session && session !== this.activeSessionId) return;
+  _findVoice(lang) {
+    if (!this.synthesis) return null;
+    if (lang === 'ta' ? !this.tamilVoice : !this.englishVoice) this.initVoices();
+    return lang === 'ta' ? this.tamilVoice : this.englishVoice;
+  }
 
-    if (this.synthesis) {
-      try {
-        if (this.synthesis.paused) this.synthesis.resume();
-
-        const utterance = new SpeechSynthesisUtterance(cleanText);
-        utterance.lang = 'en-IN';
-        utterance.rate = this.speechRate || 0.95;
-
-        if (!this.englishVoice) {
-          const voices = this.synthesis.getVoices();
-          this.englishVoice = voices.find(v => v.lang === 'en-IN') ||
-                              voices.find(v => v.lang === 'en-GB') ||
-                              voices.find(v => v.lang.startsWith('en')) || null;
-        }
-        if (this.englishVoice) {
-          utterance.voice = this.englishVoice;
-        }
-
-        this.setAudioActive(true);
-        let finished = false;
-        utterance.onend = () => {
-          this.setAudioActive(false);
-          if (!finished) {
-            finished = true;
-            if (session && session !== this.activeSessionId) return;
-            if (onEndCallback) onEndCallback();
-          }
-        };
-
-        utterance.onerror = () => {
-          this.setAudioActive(false);
-          if (!finished) {
-            finished = true;
-            if (session && session !== this.activeSessionId) return;
-            if (onEndCallback) onEndCallback();
-          }
-        };
-
-        this.synthesis.speak(utterance);
-        return;
-      } catch (e) {
-        console.warn('[SpeechAudioService] Native SpeechSynthesis English error:', e);
-      }
+  // Web Speech fallback. Reports engine 'none' when this device has no voice for the language.
+  _speakBrowser(clean, lang, onEndCallback, session, t0) {
+    const voice = this._findVoice(lang);
+    if (!this.synthesis || !voice) {
+      this._reportSpeech('none', t0);
+      if (onEndCallback) onEndCallback();
+      return;
     }
-    if (onEndCallback) onEndCallback();
+    try {
+      if (this.synthesis.paused) this.synthesis.resume();
+      const utterance = new SpeechSynthesisUtterance(clean);
+      utterance.lang = lang === 'ta' ? 'ta-IN' : 'en-IN';
+      utterance.rate = lang === 'ta' ? 0.90 : (this.speechRate || 0.95);
+      utterance.voice = voice;
+      let finished = false;
+      const done = () => {
+        if (finished) return;
+        finished = true;
+        if (session && session !== this.activeSessionId) return;
+        if (onEndCallback) onEndCallback();
+      };
+      utterance.onstart = () => this._reportSpeech('browser', t0);
+      utterance.onend = done;
+      utterance.onerror = done;
+      this.synthesis.speak(utterance);
+    } catch (e) {
+      console.warn('[SpeechAudioService] Web Speech error:', e);
+      this._reportSpeech('none', t0);
+      if (onEndCallback) onEndCallback();
+    }
+  }
+
+  speakTamil(text, onEndCallback = null, session = null) {
+    return this._speak(text, 'ta', onEndCallback, session);
+  }
+
+  speakEnglish(text, onEndCallback = null, session = null) {
+    return this._speak(text, 'en', onEndCallback, session);
   }
 
   // Smart Bilingual Audio Controller: Zero-Overlap, Monotonically Sequenced
@@ -598,14 +429,14 @@ export class SpeechAudioService {
 
     if (this.languageMode === 'ta') {
       // Tamil Only
-      this.speakTamilText(tamilText, null, session);
+      this.speakTamil(tamilText, null, session);
     } else if (this.languageMode === 'en') {
       // English Only
       this.speakEnglish(englishText, null, session);
     } else {
       // Both: Speaks Tamil first, then English sequentially with guaranteed session safety
       if (tamilText) {
-        this.speakTamilText(tamilText, () => {
+        this.speakTamil(tamilText, () => {
           // Check if user has clicked something else during Tamil playback
           if (session !== this.activeSessionId || this.isMuted) {
             return;
@@ -674,6 +505,7 @@ export class SpeechAudioService {
 
     this.recognition.onerror = (event) => {
       this.isListening = false;
+      if (event.error === 'aborted') return; // our own restart, not a failure
       if (onErrorCallback) onErrorCallback(event.error);
     };
 
@@ -696,10 +528,7 @@ export class SpeechAudioService {
 
   stopListening() {
     if (this.recognition) {
-      try {
-        this.recognition.abort(); // abort immediately terminates recording without lingering buffer locks
-      } catch (e) {}
-      try {
+      try { // stop() (not abort()) so the last words still produce a final result
         this.recognition.stop();
       } catch (e) {}
       this.isListening = false;

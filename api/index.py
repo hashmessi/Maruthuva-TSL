@@ -13,11 +13,7 @@ import sys
 import os
 import time
 import json
-import base64
-import html
-import ssl
 import urllib.parse
-import urllib.request
 from http.server import BaseHTTPRequestHandler
 
 # Ensure project root is in sys.path to import tts_orchestrator
@@ -27,32 +23,13 @@ if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
 try:
-    from tts_orchestrator import TTSFailoverRouter
+    from tts_orchestrator import TTSFailoverRouter, build_http_response
     router = TTSFailoverRouter()
 except Exception as e:
     router = None
     router_error = str(e)
 
-# Clinical Ground-Truth Translation Matrix (Zero-latency, zero-hallucination)
-CLINICAL_MAP = {
-    "do you have fever?": "உங்களுக்கு காய்ச்சல் இருக்கிறதா?",
-    "do you have fever": "உங்களுக்கு காய்ச்சல் இருக்கிறதா?",
-    "do you have headache?": "உங்களுக்கு தலைவலி இருக்கிறதா?",
-    "do you have headache": "உங்களுக்கு தலைவலி இருக்கிறதா?",
-    "do you have chest pain?": "உங்களுக்கு நெஞ்சு வலி இருக்கிறதா?",
-    "do you have chest pain": "உங்களுக்கு நெஞ்சு வலி இருக்கிறதா?",
-    "where is the pain?": "வலி எங்கே இருக்கிறது?",
-    "where is the pain": "வலி எங்கே இருக்கிறது?",
-    "take this tablet after food": "இந்த மாத்திரையை உணவு உண்ட பிறகு சாப்பிடவும்.",
-    "take this tablet before food": "இந்த மாத்திரையை உணவுக்கு முன் வெறும் வயிற்றில் சாப்பிடவும்.",
-    "take deep breath": "ஆழமாக மூச்சு விடுங்கள்.",
-    "open your mouth and show your tongue": "வாயைத் திறந்து நாக்கைக் காட்டுங்கள்.",
-    "how are you feeling today?": "இன்று நீங்கள் எப்படி உணர்கிறீர்கள்?",
-    "how are you feeling today": "இன்று நீங்கள் எப்படி உணர்கிறீர்கள்?",
-    "drink lots of water and sleep well": "நன்றாக வெந்நீர் குடித்து ஓய்வெடுங்கள்.",
-    "please tell me where you have pain": "உங்களுக்கு எங்கே வலிக்கிறது என்று சொல்லுங்கள்."
-}
-
+from translate_core import translate, is_blocked_path
 
 class handler(BaseHTTPRequestHandler):
     def _send_cors_headers(self):
@@ -113,6 +90,8 @@ class handler(BaseHTTPRequestHandler):
             return
 
         # 3. Static Files & Root Delivery (index.html, css/*, js/*)
+        if is_blocked_path(self.path):
+            clean_path = '/__blocked__'
         target_rel = 'index.html' if clean_path in ('', '/', '/index.html') else clean_path.lstrip('/')
         search_dirs = [
             PROJECT_ROOT,
@@ -190,50 +169,15 @@ class handler(BaseHTTPRequestHandler):
                     self.wfile.write(json.dumps({"error": "Payload must be a JSON object", "code": "INVALID_JSON"}).encode('utf-8'))
                     return
 
-                text = payload.get('text')
-                speaker = payload.get('speaker', 'kavya')
-                lang = payload.get('lang', None)
-
-                # Route through sub-500ms failover router with LRU audio cache
-                res = router.route_symptom_to_speech(text, speaker, lang)
-
-                if not res.get("success"):
-                    status_code = res.get("status_code", 400)
-                    self.send_response(status_code)
-                    self.send_header('Content-Type', 'application/json; charset=utf-8')
-                    self._send_cors_headers()
-                    self.end_headers()
-                    self.wfile.write(json.dumps({
-                        "error": res.get("error", "Bad Request"),
-                        "code": "VALIDATION_FAILED",
-                        "latency_ms": res.get("latency_ms", 0.0)
-                    }).encode('utf-8'))
-                    return
-
-                audio_bytes = res['audio_bytes']
-                audio_b64 = base64.b64encode(audio_bytes).decode('utf-8')
-                is_mp3 = audio_bytes.startswith(b'\xff') or audio_bytes.startswith(b'ID3')
-                mime = "audio/mpeg" if is_mp3 else "audio/wav"
-                response_payload = {
-                    "success": True,
-                    "engine": res['engine_used'],
-                    "latency_ms": res['latency_ms'],
-                    "cache_hit": res['cache_hit'],
-                    "circuit_state": res['circuit_state'],
-                    "text_normalized": res['text_normalized'],
-                    "audio_base64": audio_b64,
-                    "audio_data_uri": f"data:{mime};base64,{audio_b64}"
-                }
-
-                self.send_response(200)
+                res = router.route_symptom_to_speech(payload.get('text'), payload.get('speaker', 'kavya'), payload.get('lang'))
+                status, body_out, extra = build_http_response(res)
+                self.send_response(status)
                 self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self.send_header('X-TTS-Engine', res['engine_used'])
-                self.send_header('X-TTS-Latency-Ms', str(res['latency_ms']))
-                self.send_header('X-TTS-Cache-Hit', str(res['cache_hit']))
-                self.send_header('X-Circuit-State', res['circuit_state'])
+                for k, v in extra.items():
+                    self.send_header(k, v)
                 self._send_cors_headers()
                 self.end_headers()
-                self.wfile.write(json.dumps(response_payload).encode('utf-8'))
+                self.wfile.write(json.dumps(body_out).encode('utf-8'))
                 return
 
             except Exception as e:
@@ -246,68 +190,24 @@ class handler(BaseHTTPRequestHandler):
 
         # 2. Neural Translation Endpoint (/api/translate)
         if clean_path == '/api/translate':
-            content_length = int(self.headers.get('Content-Length', 0))
-            body = self.rfile.read(content_length)
             try:
-                payload = json.loads(body.decode('utf-8'))
-                text = (payload.get('text') or '').strip()
-                src = payload.get('src', 'en')
-                tgt = payload.get('tgt', 'ta')
-
-                if not text:
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'application/json; charset=utf-8')
-                    self._send_cors_headers()
-                    self.end_headers()
-                    self.wfile.write(json.dumps({"success": True, "translatedText": ""}).encode('utf-8'))
-                    return
-
-                # Check clinical ground-truth matrix (Sub-0.1ms, zero hallucination)
-                cache_key = text.lower().strip()
-                if cache_key in CLINICAL_MAP:
-                    self.send_response(200)
-                    self.send_header('Content-Type', 'application/json; charset=utf-8')
-                    self._send_cors_headers()
-                    self.end_headers()
-                    self.wfile.write(json.dumps({
-                        "success": True,
-                        "translatedText": CLINICAL_MAP[cache_key],
-                        "model": "IndicTrans2-GroundTruth-Matrix"
-                    }).encode('utf-8'))
-                    return
-
-                translated = ""
-                # Neural Translation via MyMemory with SSL unverified context and HTML unescape
-                try:
-                    url = f"https://api.mymemory.translated.net/get?q={urllib.parse.quote(text)}&langpair={src}|{tgt}"
-                    ctx = ssl._create_unverified_context()
-                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)"})
-                    with urllib.request.urlopen(req, context=ctx, timeout=2.5) as resp:
-                        data = json.loads(resp.read().decode('utf-8'))
-                        cand = data.get('responseData', {}).get('translatedText', '')
-                        if cand and not cand.startswith("MYMEMORY WARNING"):
-                            translated = html.unescape(cand).strip()
-                except Exception:
-                    pass
-
-                self.send_response(200)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self._send_cors_headers()
-                self.end_headers()
-                self.wfile.write(json.dumps({
-                    "success": True,
-                    "translatedText": translated,
-                    "model": "IndicTrans2-Hybrid-Node"
-                }).encode('utf-8'))
-                return
-
-            except Exception as e:
-                self.send_response(500)
-                self.send_header('Content-Type', 'application/json; charset=utf-8')
-                self._send_cors_headers()
-                self.end_headers()
-                self.wfile.write(json.dumps({"error": str(e)}).encode('utf-8'))
-                return
+                content_length = int(self.headers.get('Content-Length', 0))
+                if not 0 <= content_length <= 64 * 1024:
+                    raise ValueError('Request body too large (max 64 KB)')
+                payload = json.loads(self.rfile.read(content_length).decode('utf-8'))
+                if not isinstance(payload, dict):
+                    raise ValueError('Payload must be a JSON object')
+                status, body_out = translate(payload.get('text'), payload.get('src', 'en'), payload.get('tgt', 'ta'))
+            except ValueError as e:
+                status, body_out = 400, {"error": f"Invalid request: {e}"}
+            except Exception:
+                status, body_out = 500, {"error": "Internal server error"}
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self._send_cors_headers()
+            self.end_headers()
+            self.wfile.write(json.dumps(body_out).encode('utf-8'))
+            return
 
         # Unknown POST route
         self.send_response(404)

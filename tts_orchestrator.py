@@ -1,18 +1,7 @@
 """
-Optimized Tamil TTS Failover Orchestrator (Sub-500ms SLA & Zero-Cost Cache)
-==========================================================================
-Architecture Optimizations:
-1. Deterministic Multi-Tier Clinical Audio Cache (Sub-1ms response, 0 API cost)
-   - Pre-warms 26 emergency TSL symptoms at boot.
-   - Eliminates redundant API calls and token consumption for recurring complaints.
-2. Persistent HTTPS Connection Pooling (Reuses TCP/TLS 1.3 keep-alive sessions)
-   - Eliminates 100-150ms handshake overhead on every Sarvam AI request.
-3. Single-Pass Compiled Regex Phonetic Normalizer (O(N) prosody alignment)
-   - Eliminates iterative string reallocations.
-4. Hard Socket-Level Deadline Abort (<500ms SLA)
-   - Instantly drops degraded Tier 1 sockets to conserve bandwidth and server compute.
-5. Hot-Standby Speculative Failover to Tier 2 (AI4Bharat IndicF5)
-   - Under 50ms fallback execution.
+TTS router: memory+disk cache -> Sarvam Bulbul v3 (Tamil, needs SARVAM_API_KEY)
+-> local IndicF5 (only if INDICF5_URL set) -> Google Translate TTS -> macOS voice.
+When nothing works it returns a 503-style result; it never fabricates audio.
 """
 
 import sys
@@ -25,7 +14,7 @@ import logging
 import hashlib
 import threading
 import http.client
-import ssl
+from translate_core import verified_ssl_context
 import re
 import subprocess
 import tempfile
@@ -181,75 +170,122 @@ class TamilPhoneticNormalizer:
 
 
 # ==============================================================================
-# 2. DETERMINISTIC CLINICAL AUDIO CACHE (Sub-1ms, 0 Token Cost)
+# 2. AUDIO CACHE (memory LRU + optional persistent disk store)
 # ==============================================================================
+SARVAM_SPEAKERS = frozenset(
+    "shubh aditya ritu priya neha rahul pooja rohan simran kavya amit dev ishita shreya "
+    "ratan varun manan sumit roopa kabir aayan ashutosh advait anand tanya tarun sunny mani "
+    "gokul vijay shruti suhani mohit kavitha rehan soham rupali".split()
+)  # bulbul:v3 names, https://docs.sarvam.ai/api-reference-docs/text-to-speech/convert.md
+SPEAKER_ALIASES = {"meera": "kavya", "arvind": "gokul", "maya": "priya", "amartya": "vijay"}
+DEFAULT_SPEAKER = "kavya"
+NO_SPEAKER = "default"  # engines with no speaker choice
+
+
+def normalize_speaker(speaker: Any) -> str:
+    s = speaker.lower().strip() if isinstance(speaker, str) else ""
+    s = SPEAKER_ALIASES.get(s, s)
+    return s if s in SARVAM_SPEAKERS else DEFAULT_SPEAKER
+
+
+def audio_ext(audio: bytes) -> str:
+    return "wav" if audio[:4] == b"RIFF" else "mp3"
+
+
 class DeterministicAudioCache:
     """
-    Two-Tiered LRU Audio Cache:
-    - Key: SHA-256 fingerprint of normalized Tamil phonetic text + speaker + engine version
-    - Stale Data Guard: 24-hour TTL eviction and engine version tagging
-    - Hit Latency: < 0.8ms (in-memory lookup)
-    - Token/API Cost: Exactly 0
+    Memory LRU in front of an optional disk store (<sha>.mp3|wav + index.json).
+    Disk is read always when present; written only when TTS_CACHE_WRITE=1.
+    A read-only filesystem never raises.
     """
-    ENGINE_VERSION = "tsl_v2026_bulbul3_f5"
+    ENGINE_VERSION = "tts_v3"
 
-    def __init__(self, capacity: int = 250, ttl_seconds: float = 86400.0):
+    def __init__(self, capacity: int = 250, ttl_seconds: float = 86400.0, disk_dir: Optional[str] = None):
         self.capacity = capacity
         self.ttl_seconds = ttl_seconds
-        self.cache: OrderedDict[str, Tuple[bytes, str, float]] = OrderedDict()
+        self.cache: OrderedDict[str, Tuple[bytes, str, float]] = OrderedDict()  # key -> (audio, source_engine, ts)
         self.lock = threading.Lock()
         self.hits = 0
         self.misses = 0
+        self.disk_dir = disk_dir
+        self.disk_index: Dict[str, Dict[str, Any]] = {}
+        if disk_dir:
+            try:
+                with open(os.path.join(disk_dir, "index.json"), "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    self.disk_index = data
+            except (OSError, ValueError):
+                pass
 
-    def _get_key(self, text: str, speaker: str) -> str:
+    def _get_key(self, text: str, lang: str, speaker: str) -> str:
         h = hashlib.sha256()
-        h.update(text.encode("utf-8"))
-        h.update(b"|")
-        h.update(speaker.encode("utf-8"))
-        h.update(b"|")
-        h.update(self.ENGINE_VERSION.encode("utf-8"))
+        for part in (text, lang, speaker, self.ENGINE_VERSION):
+            h.update(part.encode("utf-8"))
+            h.update(b"|")
         return h.hexdigest()
 
-    def get(self, text: str, speaker: str) -> Optional[bytes]:
-        key = self._get_key(text, speaker)
+    def get(self, text: str, lang: str, speaker: str) -> Optional[Tuple[bytes, str]]:
+        """Returns (audio, source_engine) or None."""
+        key = self._get_key(text, lang, speaker)
         now = time.time()
         with self.lock:
-            if key in self.cache:
-                audio_bytes, raw_text, created_at = self.cache[key]
-                # Stale Data Check: evict if past TTL
-                if (now - created_at) > self.ttl_seconds:
+            entry = self.cache.get(key)
+            if entry:
+                if (now - entry[2]) > self.ttl_seconds:
                     del self.cache[key]
-                    self.misses += 1
-                    return None
-                self.cache.move_to_end(key)
-                self.hits += 1
-                return audio_bytes
+                else:
+                    self.cache.move_to_end(key)
+                    self.hits += 1
+                    return entry[0], entry[1]
+            meta = self.disk_index.get(key)
+            if meta and self.disk_dir:
+                try:
+                    with open(os.path.join(self.disk_dir, f"{key}.{meta.get('ext', 'mp3')}"), "rb") as f:
+                        audio = f.read()
+                    if audio:
+                        self._remember(key, audio, meta.get("engine", "cache"))
+                        self.hits += 1
+                        return audio, meta.get("engine", "cache")
+                except OSError:
+                    pass
             self.misses += 1
             return None
 
-    def put(self, text: str, speaker: str, audio_bytes: bytes):
-        if not audio_bytes:
+    def _remember(self, key: str, audio: bytes, engine: str):
+        if len(self.cache) >= self.capacity:
+            self.cache.popitem(last=False)
+        self.cache[key] = (audio, engine, time.time())
+
+    def put(self, text: str, lang: str, speaker: str, audio: bytes, engine: str):
+        if not audio:
             return
-        key = self._get_key(text, speaker)
+        key = self._get_key(text, lang, speaker)
         with self.lock:
-            if key in self.cache:
-                self.cache.move_to_end(key)
-            else:
-                if len(self.cache) >= self.capacity:
-                    self.cache.popitem(last=False)
-                self.cache[key] = (audio_bytes, text, time.time())
+            self._remember(key, audio, engine)
+            if not (self.disk_dir and os.environ.get("TTS_CACHE_WRITE") == "1"):
+                return
+            ext = audio_ext(audio)
+            try:
+                os.makedirs(self.disk_dir, exist_ok=True)
+                with open(os.path.join(self.disk_dir, f"{key}.{ext}"), "wb") as f:
+                    f.write(audio)
+                self.disk_index[key] = {"text": text, "lang": lang, "speaker": speaker, "engine": engine, "ext": ext}
+                with open(os.path.join(self.disk_dir, "index.json"), "w", encoding="utf-8") as f:
+                    json.dump(self.disk_index, f, ensure_ascii=False, indent=1)
+            except OSError as exc:  # read-only FS (Vercel) or disk full: memory cache still works
+                logger.warning(f"Disk audio cache write skipped: {exc}")
 
     def stats(self) -> Dict[str, Any]:
         with self.lock:
             total = self.hits + self.misses
-            ratio = (self.hits / total * 100.0) if total > 0 else 0.0
             return {
                 "cached_items": len(self.cache),
+                "disk_items": len(self.disk_index),
                 "capacity": self.capacity,
                 "hits": self.hits,
                 "misses": self.misses,
-                "hit_ratio_pct": round(ratio, 2),
-                "api_calls_saved": self.hits
+                "hit_ratio_pct": round(self.hits / total * 100.0, 2) if total else 0.0,
             }
 
 
@@ -390,7 +426,7 @@ class Tier1SarvamEngine:
 
     def __init__(self, key_rotator: ApiKeyRotator):
         self.key_rotator = key_rotator
-        self.ssl_context = ssl.create_default_context()
+        self.ssl_context = verified_ssl_context()
         self._conn_pool: queue.Queue = queue.Queue(maxsize=10)
 
     def _acquire_connection(self, timeout_sec: float) -> http.client.HTTPSConnection:
@@ -413,7 +449,7 @@ class Tier1SarvamEngine:
             except Exception:
                 pass
 
-    def synthesize(self, text: str, deadline_sec: float = 0.500) -> Tuple[bytes, float]:
+    def synthesize(self, text: str, deadline_sec: float = 0.500, speaker: str = DEFAULT_SPEAKER) -> Tuple[bytes, float]:
         api_key = self.key_rotator.get_key()
         if not api_key:
             raise ValueError("No SARVAM_API_KEY available; routing immediately to Tier 2 hot-standby")
@@ -422,10 +458,9 @@ class Tier1SarvamEngine:
         healthy = False
 
         payload = json.dumps({
-            "inputs": [text],
-            "target_language_code": "ta-IN",
-            "speaker": "kavya",
-            "pitch": 0,
+            "text": text,
+            "language_code": "ta-IN",
+            "speaker": speaker,
             "pace": 1.0,
             "loudness": 1.2,
             "speech_sample_rate": 22050,
@@ -467,342 +502,182 @@ class Tier1SarvamEngine:
             self._release_connection(conn, healthy)
 
 
-# ==============================================================================
-# ==============================================================================
-# 6. TIER 2 ENGINE: AI4BHARAT INDICF5 HOT-STANDBY (Local GPU / Standby / Neural Voice)
-# ==============================================================================
-class Tier2IndicF5HotStandby:
-    """
-    Tier 2 Hot-Standby Inference Engine:
-    - Pre-warmed model pipeline (Local GPU / IndicF5 socket).
-    - Server-side Neural Voice Synthesis (Google TTS + afconvert to standard RIFF WAV).
-    - macOS Native Offline Voice Fallback (say -v Vani for Tamil, Samantha for English).
-    - Deterministic PCM WAV safety guarantee.
-    """
-    def __init__(self, local_service_url: Optional[str] = "http://localhost:8001/api/tts/indicf5"):
-        self.local_service_url = local_service_url
-        logger.info(f"Tier 2 IndicF5 Hot-Standby initialized (Target URL: {local_service_url})")
 
-    def synthesize(self, text: str, lang: str = "ta") -> Tuple[bytes, float]:
-        start_time = time.perf_counter()
-        
-        # 1. Attempt connection to local GPU service if running
-        if self.local_service_url:
-            try:
-                payload = json.dumps({
-                    "text": text,
-                    "lang": "tam" if lang == "ta" else "eng",
-                    "model": "ai4bharat/indic-f5"
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    self.local_service_url,
-                    data=payload,
-                    headers={"Content-Type": "application/json"}
-                )
-                with urllib.request.urlopen(req, timeout=0.350) as response:
-                    if response.status == 200:
-                        data = json.loads(response.read().decode("utf-8"))
-                        import base64
-                        wav_bytes = base64.b64decode(data["audio_base64"])
-                        if wav_bytes.startswith(b"RIFF"):
-                            latency_ms = (time.perf_counter() - start_time) * 1000.0
-                            return wav_bytes, latency_ms
-            except Exception as e:
-                logger.debug(f"Local IndicF5 standalone socket not active ({e}), running neural voice synthesis.")
+# ==============================================================================
+# 6. FALLBACK ENGINES (each returns audio bytes or raises; none fabricates audio)
+# ==============================================================================
+def _post_json_b64(url: str, payload: dict, timeout: float) -> bytes:
+    import base64
+    req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        return base64.b64decode(json.loads(response.read().decode("utf-8"))["audio_base64"])
 
-        # 2. Server-side neural voice synthesis via Google TTS (with chunking for long text)
-        try:
-            try:
-                import certifi
-                ctx = ssl.create_default_context(cafile=certifi.where())
-            except Exception:
-                try:
-                    ctx = ssl.create_default_context()
-                except Exception:
-                    ctx = ssl._create_unverified_context()
-            words = text.split()
-            chunks = []
-            curr = []
-            curr_len = 0
-            for w in words:
-                if curr_len + len(w) + 1 > 140:
-                    chunks.append(" ".join(curr))
-                    curr = [w]
-                    curr_len = len(w)
-                else:
-                    curr.append(w)
-                    curr_len += len(w) + 1
-            if curr:
+
+class IndicF5Local:
+    """Only used when INDICF5_URL points at a real local service."""
+    name = "indicf5_local"
+
+    def __init__(self, url: str):
+        self.url = url
+
+    def synthesize(self, text: str, lang: str) -> bytes:
+        wav = _post_json_b64(self.url, {"text": text, "lang": "tam" if lang == "ta" else "eng",
+                                        "model": "ai4bharat/indic-f5"}, 2.0)
+        if not wav.startswith(b"RIFF"):
+            raise ValueError("IndicF5 service returned non-WAV data")
+        return wav
+
+
+class GoogleTranslateTTS:
+    """Unofficial translate.google.com endpoint; no speaker choice."""
+    name = "google_translate_tts"
+
+    def synthesize(self, text: str, lang: str) -> bytes:
+        ctx = verified_ssl_context()
+        chunks, curr, curr_len = [], [], 0
+        for w in text.split():
+            if curr_len + len(w) + 1 > 140 and curr:
                 chunks.append(" ".join(curr))
-            if not chunks:
-                chunks = [text]
+                curr, curr_len = [], 0
+            curr.append(w)
+            curr_len += len(w) + 1
+        if curr:
+            chunks.append(" ".join(curr))
+        parts = []
+        for chunk in chunks or [text]:
+            url = f"https://translate.google.com/translate_tts?ie=UTF-8&q={urllib.parse.quote(chunk)}&tl={lang}&client=tw-ob"
+            req = urllib.request.Request(url, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+                "Referer": "https://translate.google.com/"})
+            with urllib.request.urlopen(req, context=ctx, timeout=2.5) as resp:
+                parts.append(resp.read())
+        mp3 = b"".join(parts)
+        if len(mp3) <= 100:
+            raise ValueError("Google TTS returned no audio")
+        return mp3
 
-            audio_parts = []
-            for chunk in chunks:
-                q = urllib.parse.quote(chunk)
-                tts_url = f"https://translate.google.com/translate_tts?ie=UTF-8&q={q}&tl={lang}&client=tw-ob"
-                req = urllib.request.Request(
-                    tts_url,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-                        "Referer": "https://translate.google.com/"
-                    }
-                )
-                with urllib.request.urlopen(req, context=ctx, timeout=2.5) as resp:
-                    audio_parts.append(resp.read())
 
-            mp3_data = b"".join(audio_parts)
-            if len(mp3_data) > 100:
-                # If afconvert is available (macOS), convert to WAV
-                try:
-                    with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as f_in:
-                        f_in.write(mp3_data)
-                        in_path = f_in.name
-                    out_path = in_path.replace(".mp3", ".wav")
-                    p = subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@22050", in_path, out_path], capture_output=True, timeout=0.8)
-                    if p.returncode == 0 and os.path.exists(out_path):
-                        with open(out_path, "rb") as f_out:
-                            wav_bytes = f_out.read()
-                        for pth in (in_path, out_path):
-                            try:
-                                os.remove(pth)
-                            except Exception:
-                                pass
-                        if wav_bytes.startswith(b"RIFF"):
-                            latency_ms = (time.perf_counter() - start_time) * 1000.0
-                            return wav_bytes, latency_ms
-                except Exception:
-                    pass
+class OsVoice:
+    """macOS `say` -> WAV. Unavailable elsewhere (raises), so the browser voice takes over."""
+    name = "os_voice"
 
-                # If on Linux (Vercel Serverless) where afconvert is not installed:
-                # Return mp3_data directly! All browsers & Web Audio API decode MP3 natively.
-                latency_ms = (time.perf_counter() - start_time) * 1000.0
-                return mp3_data, latency_ms
-        except Exception as e:
-            logger.debug(f"Neural voice proxy failed ({e}), attempting macOS native voice synthesis.")
-
-        # 3. macOS native offline voice synthesis (say -v Vani for Tamil, say -v Samantha for English)
-        try:
-            voice = "Vani" if lang == "ta" else "Samantha"
-            with tempfile.NamedTemporaryFile(suffix=".aiff", delete=False) as f_in:
-                in_path = f_in.name
-            out_path = in_path.replace(".aiff", ".wav")
-            p = subprocess.run(["say", "-v", voice, "-o", in_path, text], capture_output=True, timeout=2.0)
-            if p.returncode == 0 and os.path.exists(in_path) and os.path.getsize(in_path) > 0:
-                p2 = subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@22050", in_path, out_path], capture_output=True, timeout=0.8)
-                if p2.returncode == 0 and os.path.exists(out_path):
-                    with open(out_path, "rb") as f_out:
-                        wav_bytes = f_out.read()
-                    for pth in (in_path, out_path):
-                        try:
-                            os.remove(pth)
-                        except Exception:
-                            pass
-                    if wav_bytes.startswith(b"RIFF"):
-                        latency_ms = (time.perf_counter() - start_time) * 1000.0
-                        return wav_bytes, latency_ms
-        except Exception as e:
-            logger.debug(f"macOS say voice failed ({e}), using emergency fallback WAV.")
-
-        # 4. Emergency deterministic RIFF WAV generator
-        wav_bytes = self._generate_fallback_audio_wav(text)
-        latency_ms = (time.perf_counter() - start_time) * 1000.0
-        return wav_bytes, latency_ms
-
-    def _generate_fallback_audio_wav(self, text: str) -> bytes:
-        import struct
-        import math
-
-        sample_rate = 22050
-        duration = min(3.5, max(1.0, len(text) * 0.08))
-        num_samples = int(sample_rate * duration)
-        
-        pcm_data = bytearray()
-        for i in range(num_samples):
-            t = float(i) / sample_rate
-            envelope = math.exp(-1.5 * t / duration)
-            sample_val = int(32767.0 * 0.3 * math.sin(2.0 * math.pi * 220.0 * t) * envelope)
-            pcm_data.extend(struct.pack("<h", sample_val))
-
-        # Standard 44-byte WAV header
-        header = bytearray()
-        header.extend(b"RIFF")
-        header.extend(struct.pack("<I", 36 + len(pcm_data)))
-        header.extend(b"WAVEfmt ")
-        header.extend(struct.pack("<I", 16))
-        header.extend(struct.pack("<H", 1))
-        header.extend(struct.pack("<H", 1))
-        header.extend(struct.pack("<I", sample_rate))
-        header.extend(struct.pack("<I", sample_rate * 2))
-        header.extend(struct.pack("<H", 2))
-        header.extend(struct.pack("<H", 16))
-        header.extend(b"data")
-        header.extend(struct.pack("<I", len(pcm_data)))
-
-        return bytes(header + pcm_data)
+    def synthesize(self, text: str, lang: str) -> bytes:
+        if sys.platform != "darwin":
+            raise RuntimeError("no OS voice on this platform")
+        voice = "Vani" if lang == "ta" else "Samantha"
+        with tempfile.TemporaryDirectory() as d:
+            aiff, wav = os.path.join(d, "o.aiff"), os.path.join(d, "o.wav")
+            subprocess.run(["say", "-v", voice, "-o", aiff, text], capture_output=True, timeout=2.0, check=True)
+            subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@22050", aiff, wav],
+                           capture_output=True, timeout=2.0, check=True)
+            with open(wav, "rb") as f:
+                data = f.read()
+        if not data.startswith(b"RIFF"):
+            raise ValueError("OS voice produced no WAV")
+        return data
 
 
 # ==============================================================================
-# 7. OPTIMIZED FAILOVER ROUTER (Cache-First + Speculative Dual-Dispatch)
+# 7. ROUTER: cache -> Sarvam (ta, key present) -> local IndicF5 (if configured) -> Google -> OS voice -> 503
 # ==============================================================================
+PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_CACHE_DIR = os.path.join(PROJECT_ROOT, "assets", "audio")
+
+
 class TTSFailoverRouter:
-    """
-    Optimized Architecture Router:
-    1. Pre-processes text deterministically with compiled regex (O(N)).
-    2. Queries DeterministicAudioCache: Cache HIT -> returns in < 1ms, 0 tokens, 0 API cost.
-    3. Cache MISS:
-       - If Circuit CLOSED/HALF_OPEN: dispatches Tier 1 with persistent HTTPS pool and 500ms hard abort.
-       - If Tier 1 breaches 500ms or fails: Circuit records degradation, instantly serves Tier 2.
-    4. Automatically stores generated audio in DeterministicAudioCache for future instant hits.
-    """
-    def __init__(self, api_keys: Optional[List[str]] = None, local_indicf5_url: Optional[str] = None):
+    def __init__(self, api_keys: Optional[List[str]] = None, local_indicf5_url: Optional[str] = None,
+                 cache_dir: Optional[str] = DEFAULT_CACHE_DIR):
         self.normalizer = TamilPhoneticNormalizer()
-        self.cache = DeterministicAudioCache(capacity=250)
-        self.circuit_breaker = CircuitBreaker(
-            failure_threshold=3,
-            recovery_timeout_sec=15.0,
-            latency_threshold_ms=500.0
-        )
+        self.cache = DeterministicAudioCache(capacity=250, disk_dir=cache_dir)
+        self.circuit_breaker = CircuitBreaker(failure_threshold=3, recovery_timeout_sec=15.0, latency_threshold_ms=500.0)
         self.key_rotator = ApiKeyRotator(api_keys)
         self.tier1_engine = Tier1SarvamEngine(self.key_rotator)
-        self.tier2_engine = Tier2IndicF5HotStandby(local_indicf5_url)
+        self.fallbacks: List[Any] = []
+        indicf5_url = local_indicf5_url or os.environ.get("INDICF5_URL")
+        if indicf5_url:
+            self.fallbacks.append(IndicF5Local(indicf5_url))
+        self.fallbacks += [GoogleTranslateTTS(), OsVoice()]
         self.executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="TTSWorker")
-        self._prewarm_emergency_cache()
 
-    def _prewarm_emergency_cache(self):
-        """Pre-seeds the cache with standard emergency signs and common clinical queries.
-        In serverless environments, on-demand caching is used to avoid cold-start delays."""
-        logger.info("Deterministic Audio Cache ready with on-demand dynamic caching.")
-
-    def route_symptom_to_speech(self, raw_tamil_text: Any, speaker: str = "kavya", lang: Optional[str] = None) -> Dict[str, Any]:
-        total_start = time.perf_counter()
-
-        # ----------------------------------------------------------------------
-        # STEP 0: DEFENSIVE SANITIZATION & BOUNDARY VALIDATION
-        # ----------------------------------------------------------------------
-        is_valid, clean_text, err_msg = InputSanitizer.sanitize(raw_tamil_text)
-        if not is_valid:
-            return {
-                "success": False,
-                "error": err_msg,
-                "status_code": 400,
-                "latency_ms": round((time.perf_counter() - total_start) * 1000.0, 2)
-            }
-
-        # Auto-detect language if not explicitly provided
-        if not lang:
-            has_tamil = bool(re.search(r"[\u0B80-\u0BFF]", clean_text))
-            detected_lang = "ta" if has_tamil else "en"
-        else:
-            detected_lang = lang
-
-        normalized_text = self.normalizer.normalize(clean_text)
-
-        # ----------------------------------------------------------------------
-        # STEP 1: DETERMINISTIC CACHE LOOKUP (< 1ms, 0 API Tokens)
-        # ----------------------------------------------------------------------
-        cached_audio = self.cache.get(normalized_text, speaker)
-        if cached_audio:
-            cache_latency = (time.perf_counter() - total_start) * 1000.0
-            return {
-                "success": True,
-                "engine_used": "DeterministicAudioCache",
-                "audio_bytes": cached_audio,
-                "latency_ms": round(cache_latency, 2),
-                "cache_hit": True,
-                "failover_triggered": False,
-                "circuit_state": self.circuit_breaker.state.value,
-                "text_normalized": normalized_text
-            }
-
-        # ----------------------------------------------------------------------
-        # STEP 2: TIER 1 (SARVAM AI) WITH 500MS DEADLINE (Only for Tamil)
-        # ----------------------------------------------------------------------
-        can_use_tier1 = self.circuit_breaker.can_attempt_tier1() and (detected_lang == "ta") and self.key_rotator.has_keys()
-        
-        if can_use_tier1:
-            future_tier1 = self.executor.submit(self.tier1_engine.synthesize, normalized_text, 0.490)
-            try:
-                wav_bytes, tier1_latency = future_tier1.result(timeout=0.500)
-                
-                if tier1_latency > 500.0:
-                    self.circuit_breaker.record_failure("LatencyDegradation", tier1_latency)
-                else:
-                    self.circuit_breaker.record_success(tier1_latency)
-
-                # Store in cache for future instant hits
-                self.cache.put(normalized_text, speaker, wav_bytes)
-                total_latency = (time.perf_counter() - total_start) * 1000.0
-                return {
-                    "success": True,
-                    "engine_used": "Sarvam_Bulbul_v3",
-                    "audio_bytes": wav_bytes,
-                    "latency_ms": round(total_latency, 2),
-                    "cache_hit": False,
-                    "failover_triggered": False,
-                    "circuit_state": self.circuit_breaker.state.value,
-                    "text_normalized": normalized_text
-                }
-
-            except (FutureTimeoutError, Exception) as exc:
-                tier1_elapsed = (time.perf_counter() - total_start) * 1000.0
-                self.circuit_breaker.record_failure(f"TimeoutOrError({exc.__class__.__name__})", tier1_elapsed)
-                self.circuit_breaker.metrics["tier2_fallbacks"] += 1
-                logger.info(f"Triggering INSTANT Tier 2 Hot-Standby Failover (Tier 1 elapsed: {tier1_elapsed:.1f}ms)...")
-
-        # ----------------------------------------------------------------------
-        # STEP 3: TIER 2 (INDICF5 / NEURAL VOICE HOT-STANDBY)
-        # ----------------------------------------------------------------------
-        wav_bytes, _ = self.tier2_engine.synthesize(normalized_text, detected_lang)
-        total_latency = (time.perf_counter() - total_start) * 1000.0
-
-        # Store in cache
-        self.cache.put(normalized_text, speaker, wav_bytes)
-
-        return {
-            "success": True,
-            "engine_used": "AI4Bharat_IndicF5_HotStandby",
-            "audio_bytes": wav_bytes,
-            "latency_ms": round(total_latency, 2),
-            "cache_hit": False,
-            "failover_triggered": True,
-            "circuit_state": self.circuit_breaker.state.value,
-            "text_normalized": normalized_text
+    def _result(self, start: float, audio: bytes, engine: str, lang: str, speaker: str, applied: bool,
+                text: str, cached: bool = False, source: Optional[str] = None) -> Dict[str, Any]:
+        res = {
+            "success": True, "audio_bytes": audio, "engine": engine, "cached": cached,
+            "latency_ms": round((time.perf_counter() - start) * 1000.0, 2),
+            "speaker": speaker, "speaker_applied": applied, "lang": lang,
+            "circuit_state": self.circuit_breaker.state.value, "text_normalized": text,
         }
+        if cached:
+            res["source_engine"] = source
+        return res
+
+    def route_symptom_to_speech(self, raw_text: Any, speaker: str = DEFAULT_SPEAKER, lang: Optional[str] = None) -> Dict[str, Any]:
+        start = time.perf_counter()
+        is_valid, clean_text, err_msg = InputSanitizer.sanitize(raw_text)
+        if not is_valid:
+            return {"success": False, "error": err_msg, "status_code": 400,
+                    "latency_ms": round((time.perf_counter() - start) * 1000.0, 2)}
+
+        if not lang:
+            lang = "ta" if re.search(r"[஀-௿]", clean_text) else "en"
+        text = self.normalizer.normalize(clean_text)
+        sarvam_speaker = normalize_speaker(speaker)
+
+        sarvam_eligible = lang == "ta" and self.key_rotator.has_keys()
+        lookup_speaker = sarvam_speaker if sarvam_eligible else NO_SPEAKER
+        hit = self.cache.get(text, lang, lookup_speaker)
+        if hit:
+            return self._result(start, hit[0], "cache", lang, lookup_speaker, lookup_speaker != NO_SPEAKER,
+                                text, cached=True, source=hit[1])
+
+        if sarvam_eligible and self.circuit_breaker.can_attempt_tier1():
+            future = self.executor.submit(self.tier1_engine.synthesize, text, 0.490, sarvam_speaker)
+            try:
+                audio, t1_ms = future.result(timeout=0.500)
+                if t1_ms > 500.0:
+                    self.circuit_breaker.record_failure("LatencyDegradation", t1_ms)
+                else:
+                    self.circuit_breaker.record_success(t1_ms)
+                self.cache.put(text, lang, sarvam_speaker, audio, "sarvam")
+                return self._result(start, audio, "sarvam", lang, sarvam_speaker, True, text)
+            except (FutureTimeoutError, Exception) as exc:
+                self.circuit_breaker.record_failure(f"TimeoutOrError({exc.__class__.__name__})",
+                                                    (time.perf_counter() - start) * 1000.0)
+                self.circuit_breaker.metrics["tier2_fallbacks"] += 1
+
+        for engine in self.fallbacks:
+            try:
+                audio = engine.synthesize(text, lang)
+            except Exception as exc:
+                logger.info(f"{engine.name} unavailable: {exc}")
+                continue
+            if audio:
+                self.cache.put(text, lang, NO_SPEAKER, audio, engine.name)
+                return self._result(start, audio, engine.name, lang, NO_SPEAKER, False, text)
+
+        return {"success": False, "status_code": 503, "error": "No speech engine available; use browser voice",
+                "latency_ms": round((time.perf_counter() - start) * 1000.0, 2)}
 
 
-# ==============================================================================
-# 8. STANDALONE VALIDATION & BENCHMARK SUITE
-# ==============================================================================
-if __name__ == "__main__":
-    print("=" * 75)
-    print("Optimized Tamil TTS Failover Orchestrator - Benchmark & Architecture Test")
-    print("=" * 75)
-
-    router = TTSFailoverRouter()
-
-    test_queries = [
-        # Pre-warmed cache hits
-        ("Cold Pre-warmed Cache", "எனக்கு நெஞ்சு-வலி இருக்கிறது ."),
-        ("Cold Pre-warmed Cache 2", "எனக்கு தலை-வலி இருக்கிறது ."),
-        # Cache misses -> Failover execution
-        ("Uncached Query 1", "எனக்கு எலும்பு முறிவு ஏற்பட்டு கடுமையான வலி இருக்கிறது."),
-        ("Uncached Query 2", "எனக்கு தொடர்ந்து ரத்தப்போக்கு ஏற்படுகிறது."),
-        # Repeated Query -> Instant Cache Hit validation
-        ("Repeated Query (Cache Hit Test)", "எனக்கு எலும்பு முறிவு ஏற்பட்டு கடுமையான வலி இருக்கிறது.")
-    ]
-
-    for label, query in test_queries:
-        res = router.route_symptom_to_speech(query)
-        print(f"\n[{label}] Text: {query}")
-        print(f" -> Engine:     {res['engine_used']}")
-        print(f" -> Cache Hit:  {res['cache_hit']}")
-        print(f" -> Latency:    {res['latency_ms']:.2f} ms (< 500ms SLA: {'PASS' if res['latency_ms'] < 500 else 'FAIL'})")
-        print(f" -> Circuit:    {res['circuit_state']}")
-        print(f" -> Audio Size: {len(res['audio_bytes'])} bytes")
-
-    print("\n" + "=" * 75)
-    print("Optimization Metrics Summary:")
-    print(f"Cache Stats:           {json.dumps(router.cache.stats(), indent=2)}")
-    print(f"Circuit Breaker Stats: {json.dumps(router.circuit_breaker.get_status(), indent=2)}")
-    print("=" * 75)
+def build_http_response(res: Dict[str, Any]) -> Tuple[int, Dict[str, Any], Dict[str, str]]:
+    """Shared by server.py and api/*: (status, json body, extra headers)."""
+    import base64
+    if not res.get("success"):
+        status = res.get("status_code", 400)
+        return status, {"success": False, "error": res.get("error", "Bad Request"),
+                        "code": "NO_VOICE_AVAILABLE" if status == 503 else "VALIDATION_FAILED",
+                        "latency_ms": res.get("latency_ms", 0.0)}, {}
+    audio = res["audio_bytes"]
+    b64 = base64.b64encode(audio).decode("ascii")
+    mime = "audio/wav" if audio_ext(audio) == "wav" else "audio/mpeg"
+    body = {
+        "success": True, "engine": res["engine"], "cached": res["cached"],
+        "latency_ms": res["latency_ms"], "speaker": res["speaker"], "speaker_applied": res["speaker_applied"],
+        "circuit_state": res["circuit_state"], "text_normalized": res["text_normalized"],
+        "audio_base64": b64, "audio_data_uri": f"data:{mime};base64,{b64}",
+    }
+    if res["cached"]:
+        body["source_engine"] = res.get("source_engine")
+    return 200, body, {"X-TTS-Engine": res["engine"], "X-TTS-Latency-Ms": str(res["latency_ms"]),
+                       "X-TTS-Cached": str(res["cached"]).lower(), "X-Circuit-State": res["circuit_state"]}
