@@ -676,8 +676,3 @@ export const TSL_MEDICAL_LEXICON = [
 export function getTslSignById(id) {
   return TSL_MEDICAL_LEXICON.find(s => s.id === id);
 }
-
-export function getTslSignsByCategory(category) {
-  if (!category || category === 'all') return TSL_MEDICAL_LEXICON;
-  return TSL_MEDICAL_LEXICON.filter(s => s.category === category);
-}

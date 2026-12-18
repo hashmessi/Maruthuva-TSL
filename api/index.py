@@ -22,6 +22,8 @@ PROJECT_ROOT = os.path.abspath(os.path.join(CURRENT_DIR, ".."))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
+from stt_core import stt_key
+
 try:
     from tts_orchestrator import TTSFailoverRouter, build_http_response
     router = TTSFailoverRouter()
@@ -58,6 +60,7 @@ class handler(BaseHTTPRequestHandler):
                 "platform": "Vercel Serverless Edge",
                 "circuit_breaker": cb_state,
                 "cached_items": cached_count,
+                "stt": bool(stt_key()),
                 "timestamp": time.time()
             }
             self.send_response(200)

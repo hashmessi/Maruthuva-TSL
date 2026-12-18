@@ -383,7 +383,7 @@ class MedTslApp {
         status.dataset.err = '1';
         status.textContent = code === 'not-allowed' || code === 'service-not-allowed'
           ? 'Microphone is blocked. Allow it in the browser, or type instead.'
-          : code === 'no-speech' ? 'Nothing heard. Try again.' : 'Voice input is not available here. Type instead.';
+          : code === 'no-speech' ? 'Nothing heard. Try again.' : code === 'stt_failed' ? 'Could not transcribe. Try again or type.' : 'Voice input is not available here. Type instead.';
       });
     if (ok) {
       status.dataset.err = '';

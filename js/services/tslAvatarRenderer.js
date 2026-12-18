@@ -1,2608 +1,626 @@
-// ============================================================================
-// TSL & ISL Hand Sign Renderer (Medical Text-to-Hand Sign Engine)
-// Replaces human stick figure with high-definition, articulated 3D hand anatomy
-// Features: 21 Landmark Joint Kinematics, 5-Finger Articulation & Trajectory Arcs
-// ============================================================================
+// 3D upper-body signer (Three.js, vendored). Draft signs: not reviewed by a Deaf TSL signer.
+// Pose data lives in ../data/signPoses.js; arms use analytic two-bone IK; hands are fully articulated.
+import * as THREE from '/vendor/three/three.module.js';
 import { getTslSignById } from '../data/tslMedicalVocabulary.js?v=20260911_hd_hands_v4';
+import { ANCHORS, SHAPES, SIGNS, REST, DEFAULT_ELBOW } from '../data/signPoses.js';
 
-export class TslAvatarRenderer {
-  constructor(canvasElement) {
-    this.canvas = canvasElement;
-    this.ctx = canvasElement ? canvasElement.getContext('2d') : null;
-    this.isPlaying = false;
-    this.currentSign = null;
-    this.signSequence = [];
-    this.sequenceIndex = 0;
-    this.animationSpeed = 1.0;
-    this.animationStartTime = 0;
-    this.currentFrameId = null;
+const { Vector3: V3, Quaternion: Q4, Matrix4: M4 } = THREE;
+const D2R = Math.PI / 180;
+const HS = 1.25; // hand scale (readability)
+const L1 = 0.29, L2 = 0.27; // upper arm, forearm
+const SHOULDER = { R: new V3(-0.215, 0.485, 0), L: new V3(0.215, 0.485, 0) };
+const WIDE = new Set(['fever', 'eye_ear_pain', 'emergency_sos', 'dizziness', 'morning_afternoon_night']);
+const TRANS = 300, REST_TRANS = 600, END_PAUSE = 700;
+const smooth = (u) => u * u * (3 - 2 * u);
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
 
-    // Hand Engine State
-    this.avatarState = this.getDefaultState();
-    this.targetState = this.getDefaultState();
-    this.prevState = this.getDefaultState();
-    this.transitionProgress = 1.0;
-    this.transitionDuration = 400; // ms
-    this.currentPoseOnComplete = null;
+// Registry of recorded clips: playSign prefers these over authored poses.
+export const clipRegistry = new Map();
+export function setClips(obj) {
+  clipRegistry.clear();
+  for (const [id, clip] of Object.entries(obj || {})) if (clip) clipRegistry.set(id, clip);
+}
 
-    this.onSequenceStep = null;
-    this.onSequenceComplete = null;
+// ---------------------------------------------------------------- body collision
+const PROF = [[-0.14, 0.165], [0, 0.168], [0.14, 0.172], [0.28, 0.186], [0.38, 0.194], [0.46, 0.2], [0.51, 0.17], [0.55, 0.11], [0.58, 0.055]];
+const TD = 0.55; // torso depth / width
+function torsoR(y) {
+  if (y <= PROF[0][0]) return PROF[0][1];
+  for (let i = 1; i < PROF.length; i++) {
+    if (y <= PROF[i][0]) { const [y0, r0] = PROF[i - 1], [y1, r1] = PROF[i]; return r0 + ((r1 - r0) * (y - y0)) / (y1 - y0); }
+  }
+  return PROF[PROF.length - 1][1];
+}
+// Push a point just outside torso / head / neck (in place).
+function pushOut(p, m) {
+  if (p.y < 0.58 && p.y > -0.2) {
+    const r = torsoR(p.y), a = r + m, b = r * TD + m;
+    const q = (p.x / a) ** 2 + (p.z / b) ** 2;
+    if (q < 1) { if (q < 1e-6) p.z = b; else { const k = 1 / Math.sqrt(q); p.x *= k; p.z *= k; } }
+  }
+  const a = 0.095 + m, b = 0.115 + m, c = 0.1 + m;
+  const dx = p.x / a, dy = (p.y - 0.76) / b, dz = (p.z - 0.01) / c, q = dx * dx + dy * dy + dz * dz;
+  if (q < 1) {
+    if (q < 1e-6) p.z = 0.01 + c;
+    else { const k = 1 / Math.sqrt(q); p.x *= k; p.y = 0.76 + (p.y - 0.76) * k; p.z = 0.01 + (p.z - 0.01) * k; }
+  }
+  if (p.y > 0.53 && p.y < 0.66) {
+    const r = 0.05 + m, zz = p.z + 0.005, qq = p.x * p.x + zz * zz;
+    if (qq < r * r) { if (qq < 1e-8) p.z = r; else { const k = r / Math.sqrt(qq); p.x *= k; p.z = zz * k - 0.005; } }
+  }
+}
 
-    // Motion ripples & particles for visual trajectory feedback
-    this.motionRipples = [];
-    this.motionParticles = [];
-    this.animTime = 0;
+// ---------------------------------------------------------------- hand rig
+const FD = [ // index..pinky: x offset, knuckle y, phalanx lengths, radius
+  { x: 0.0425, y: 0.097, L: [0.04, 0.023, 0.019], r: 0.0138 },
+  { x: 0.0142, y: 0.1, L: [0.044, 0.026, 0.02], r: 0.0142 },
+  { x: -0.0142, y: 0.097, L: [0.041, 0.024, 0.019], r: 0.0134 },
+  { x: -0.0425, y: 0.092, L: [0.032, 0.018, 0.017], r: 0.0124 },
+];
+const TH_L = [0.03, 0.034, 0.028];
+const MAXF = [90 * D2R, 105 * D2R, 80 * D2R], MAXT = [50 * D2R, 55 * D2R, 75 * D2R];
+const SPREAD_DIR = [0, 1, 1, -1, -1];
+const geoCache = new Map();
+function taper(len, rb, rt) {
+  const key = `${len}|${rb}|${rt}`;
+  if (!geoCache.has(key)) geoCache.set(key, new THREE.CylinderGeometry(rt, rb, len, 14, 1).translate(0, len / 2, 0));
+  return geoCache.get(key);
+}
+const SPH = new THREE.SphereGeometry(1, 20, 14);
 
-    if (this.canvas) {
-      this.resize();
-      this.startRenderLoop();
+function makeHand(s, M) {
+  const root = new THREE.Group();
+  root.scale.setScalar(HS);
+  const mesh = (g, mat, parent, x = 0, y = 0, z = 0, sx = 1, sy = 1, sz = 1) => {
+    const m = new THREE.Mesh(g, mat);
+    m.position.set(x, y, z); m.scale.set(sx, sy, sz); parent.add(m); return m;
+  };
+  mesh(SPH, M.skin, root, 0, 0.052, 0, 0.058, 0.056, 0.024);              // palm
+  mesh(SPH, M.palm, root, 0, 0.046, 0.015, 0.04, 0.038, 0.01);            // palm pad (darker)
+  mesh(SPH, M.skin, root, s * 0.034, 0.04, 0.006, 0.03, 0.044, 0.02);     // thenar base
+  mesh(SPH, M.skin, root, 0, 0.0, 0, 0.034, 0.03, 0.026);                 // wrist blend
+  const mk = (parent, x, y, z) => { const o = new THREE.Object3D(); o.position.set(x, y, z); parent.add(o); return o; };
+  const rig = { root, s, fingers: [], tips: [] };
+  rig.mk = { wrist: mk(root, 0, 0, 0), palm: mk(root, 0, 0.05, 0.026), back: mk(root, 0, 0.05, -0.024), knuckle: mk(root, 0, 0.098, 0) };
+  FD.forEach((f, i) => {
+    const sp = new THREE.Group(); sp.position.set(s * f.x, f.y, 0); root.add(sp);
+    const joints = []; let parent = sp, rb = f.r;
+    for (let j = 0; j < 3; j++) {
+      const jg = new THREE.Group(); parent.add(jg); joints.push(jg);
+      const rt = rb * 0.9;
+      mesh(SPH, M.skin, jg, 0, 0, 0, rb, rb, rb);
+      mesh(taper(f.L[j], rb, rt), M.skin, jg);
+      if (j === 2) {
+        mesh(SPH, M.skin, jg, 0, f.L[j], 0, rt, rt, rt);
+        mesh(SPH, M.nail, jg, 0, f.L[j] * 0.6, -rt * 0.8, rt * 0.62, f.L[j] * 0.36, rt * 0.2);
+        rig.tips.push(mk(jg, 0, f.L[j], rt * 0.7));
+      }
+      const next = new THREE.Group(); next.position.y = f.L[j]; jg.add(next); parent = next; rb = rt;
     }
+    rig.fingers.push({ sp, joints });
+  });
+  // thumb: abduction group + 3 joints flexing about an oblique axis (toward palm, across it)
+  const tb = new THREE.Group(); tb.position.set(s * 0.046, 0.034, 0.008); root.add(tb);
+  const abd = new THREE.Group(); tb.add(abd);
+  const axis = new V3(1, 0, 0.7 * s).normalize();
+  const tj = []; let tp = abd, rb = 0.0172;
+  for (let j = 0; j < 3; j++) {
+    const jg = new THREE.Group(); tp.add(jg); tj.push(jg);
+    const rt = rb * 0.9;
+    mesh(SPH, M.skin, jg, 0, 0, 0, rb, rb, rb);
+    mesh(taper(TH_L[j], rb, rt), M.skin, jg);
+    if (j === 2) {
+      mesh(SPH, M.skin, jg, 0, TH_L[j], 0, rt, rt, rt);
+      mesh(SPH, M.nail, jg, 0, TH_L[j] * 0.6, -rt * 0.8, rt * 0.62, TH_L[j] * 0.34, rt * 0.2);
+      rig.mk.thumb = mk(jg, 0, TH_L[j], rt * 0.7);
+    }
+    const next = new THREE.Group(); next.position.y = TH_L[j]; jg.add(next); tp = next; rb = rt;
+  }
+  rig.thumb = { abd, joints: tj, axis };
+  rig.mk.index = rig.tips[0]; rig.mk.middle = rig.tips[1];
+  return rig;
+}
+const _q = new Q4();
+function poseHand(rig, a) {
+  const s = rig.s;
+  for (let f = 0; f < 4; f++) {
+    const F = rig.fingers[f];
+    F.sp.rotation.z = -s * SPREAD_DIR[f + 1] * a[16 + f] * D2R;
+    for (let j = 0; j < 3; j++) F.joints[j].rotation.x = a[(f + 1) * 3 + j] * MAXF[j];
+  }
+  rig.thumb.abd.rotation.z = -s * a[15] * D2R;
+  for (let j = 0; j < 3; j++) rig.thumb.joints[j].quaternion.copy(_q.setFromAxisAngle(rig.thumb.axis, a[j] * MAXT[j]));
+}
+function refPos(rig, name, out) {
+  rig.root.updateMatrixWorld(true);
+  if (name === 'tips') {
+    out.set(0, 0, 0); const t = new V3();
+    for (const m of rig.tips) out.add(m.getWorldPosition(t));
+    return out.multiplyScalar(1 / rig.tips.length);
+  }
+  return (rig.mk[name] || rig.mk.palm).getWorldPosition(out);
+}
+function shapeToArr(sh) { // 15 curls then 5 spreads
+  const a = new Float32Array(20);
+  for (let f = 0; f < 5; f++) {
+    const c = sh.curl[f];
+    for (let j = 0; j < 3; j++) a[f * 3 + j] = Array.isArray(c) ? c[j] : c;
+    a[15 + f] = sh.spread[f];
+  }
+  return a;
+}
+
+// ---------------------------------------------------------------- state helpers
+function blend(a, b, w, out) {
+  out = out || { wrist: new V3(), quat: new Q4(), shape: new Float32Array(20), elbow: new V3(), ref: a.ref };
+  out.wrist.lerpVectors(a.wrist, b.wrist, w);
+  out.quat.copy(a.quat).slerp(b.quat, w);
+  out.elbow.lerpVectors(a.elbow, b.elbow, w);
+  for (let i = 0; i < 20; i++) out.shape[i] = a.shape[i] + (b.shape[i] - a.shape[i]) * w;
+  out.ref = w < 0.5 ? a.ref : b.ref;
+  return out;
+}
+const cloneState = (s) => blend(s, s, 0);
+const DIRS = { up: [0, 1, 0], down: [0, -1, 0], fwd: [0, 0, 1], back: [0, 0, -1], lt: [1, 0, 0], rt: [-1, 0, 0] };
+function dirVec(spec, s, n, out) {
+  if (Array.isArray(spec)) return out.set(spec[0], spec[1], spec[2]).normalize();
+  if (spec === 'body') return out.copy(n).negate();
+  if (spec === 'out') return out.copy(n);
+  if (spec === 'in') return out.set(s, 0, 0);
+  if (spec === 'outw') return out.set(-s, 0, 0);
+  const d = DIRS[spec] || DIRS.fwd; return out.set(d[0], d[1], d[2]);
+}
+const PLANES = { xy: [[1, 0, 0], [0, 1, 0]], xz: [[1, 0, 0], [0, 0, 1]], yz: [[0, 1, 0], [0, 0, 1]] };
+
+function ik(S, W, hint, out) { // returns elbow in out.elbow, clamped wrist in out.wrist
+  const d0 = W.clone().sub(S); let d = d0.length();
+  const max = L1 + L2 - 1e-3, min = Math.abs(L1 - L2) + 1e-2;
+  d = clamp(d, min, max);
+  const dir = d0.lengthSq() > 1e-9 ? d0.normalize() : new V3(0, -1, 0);
+  const a = (L1 * L1 - L2 * L2 + d * d) / (2 * d), h = Math.sqrt(Math.max(L1 * L1 - a * a, 0));
+  const perp = hint.clone().addScaledVector(dir, -hint.dot(dir));
+  if (perp.lengthSq() < 1e-6) perp.set(0, -1, 0).addScaledVector(dir, dir.y);
+  perp.normalize();
+  out.wrist.copy(S).addScaledVector(dir, d);
+  out.elbow.copy(S).addScaledVector(dir, a).addScaledVector(perp, h);
+}
+
+// ---------------------------------------------------------------- renderer
+export class TslAvatarRenderer {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.currentSign = null;
+    this.speed = 1;
+    this.reduced = typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    this.ok = false;
+    this.mode = 'live'; // live | frozen
+    this.t = 0; this.tl = null; this.items = []; this.idx = 0; this.done = true; this.restAt = 0;
+    this.snap = null; this.cur = {}; this.ctx = {}; this.animTime = 0;
+    this.view = { cur: 0, target: 0 };
+    this._last = null; this.token = 0;
+    if (!canvas) return;
+    try {
+      this.gl = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+    } catch (e) { console.warn('Signer: WebGL unavailable', e); return; }
+    this.ok = true;
+    this._build();
+    this.restTl = this._signTimeline([{ t: 0 }]);
+    this.tl = this.restTl;
+    this._compute(this.tl, 0);
+    this.resize();
+    if (typeof ResizeObserver === 'function') new ResizeObserver(() => this.resize()).observe(canvas);
+    this._prev = 0;
+    requestAnimationFrame((n) => this._loop(n));
   }
 
-  getDefaultState() {
-    return {
-      // Left Hand (visible during two-handed signs)
-      leftHand: {
-        visible: false,
-        x: -75,
-        y: 10,
-        rotation: 0,
-        scale: 1.35,
-        palmFacing: 'front',
-        pattern: 'open_palm',
-        curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-        spread: [-25, -12, 0, 12, 25]
-      },
-      // Right Hand (Prominent centered hand)
-      rightHand: {
-        visible: true,
-        x: 0,
-        y: 8,
-        rotation: 0,
-        scale: 1.45,
-        palmFacing: 'front',
-        pattern: 'open_palm',
-        curl: [0.1, 0.12, 0.12, 0.12, 0.12],
-        spread: [25, 12, 0, -12, -25]
-      },
-      // Sign Motion Dynamics
-      motionType: 'idle',
-      motionProgress: 0,
-      highlightRegion: null,
-      pulseGlow: 0,
-      signNameTa: '',
-      signNameEn: '',
-      handshapeDesc: 'தயார் நிலை (Ready)',
-      activeHand: 'right',
-      motionArrow: null
-    };
+  // ---- scene
+  _build() {
+    const scene = (this.scene = new THREE.Scene());
+    scene.background = new THREE.Color('#14181d');
+    this.camera = new THREE.PerspectiveCamera(28, 1, 0.1, 20);
+    scene.add(new THREE.HemisphereLight(0xdfe9f5, 0x2b2f36, 1.1));
+    const key = new THREE.DirectionalLight(0xfff1e2, 2.3); key.position.set(-0.8, 1.4, 1.6); scene.add(key);
+    const fill = new THREE.DirectionalLight(0xbcd2ff, 0.7); fill.position.set(1.4, 0.4, 1.2); scene.add(fill);
+    const rim2 = new THREE.DirectionalLight(0xfff4ea, 0.9); rim2.position.set(1, 0.9, 1); scene.add(rim2);
+    const rim = new THREE.DirectionalLight(0x9ee3e0, 1.6); rim.position.set(0.2, 1, -1.6); scene.add(rim);
+    const std = (c, r = 0.62) => new THREE.MeshStandardMaterial({ color: c, roughness: r, metalness: 0 });
+    const M = (this.M = { skin: std('#dba983'), palm: std('#cc9774'), nail: std('#e9c1b0', 0.35), top: std('#0d9488', 0.85), hair: std('#2b1c15', 0.8) });
+    const fig = new THREE.Group(); scene.add(fig);
+    // torso (lathe, squashed in depth)
+    const torso = new THREE.Mesh(new THREE.LatheGeometry(PROF.map(([y, r]) => new THREE.Vector2(r, y)), 48), M.top);
+    torso.scale.z = TD; fig.add(torso);
+    const cap = new THREE.Mesh(SPH, M.top); cap.scale.set(0.17, 0.02, 0.17 * TD); cap.position.y = -0.14; fig.add(cap);
+    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.044, 0.05, 0.14, 24), M.skin); neck.position.set(0, 0.6, -0.005); fig.add(neck);
+    // head
+    const head = new THREE.Group(); head.position.set(0, 0.76, 0.01); fig.add(head);
+    const hm = new THREE.Mesh(SPH, M.skin); hm.scale.set(0.095, 0.115, 0.1); head.add(hm);
+    const part = (g, mat, p, sc, rot) => { const m = new THREE.Mesh(g, mat); m.position.set(...p); m.scale.set(...sc); if (rot) m.rotation.set(...rot); head.add(m); return m; };
+    const dark = std('#241812', 0.5), white = std('#f4f1ec', 0.3), lip = std('#8f3b3a', 0.5);
+    for (const sx of [-1, 1]) {
+      part(SPH, white, [sx * 0.036, 0.015, 0.088], [0.0135, 0.01, 0.007]);
+      part(SPH, dark, [sx * 0.036, 0.015, 0.094], [0.0063, 0.0063, 0.004]);
+      part(new THREE.CapsuleGeometry(1, 2, 4, 8), M.hair, [sx * 0.037, 0.043, 0.089], [0.0034, 0.0075, 0.003], [0, 0, Math.PI / 2 - sx * 0.12]);
+      part(SPH, M.skin, [sx * 0.096, -0.002, -0.02], [0.012, 0.026, 0.018]);
+    }
+    part(SPH, M.skin, [0, -0.017, 0.098], [0.011, 0.016, 0.014]);
+    const mouth = part(new THREE.TorusGeometry(0.02, 0.0025, 8, 20, Math.PI), lip, [0, -0.043, 0.088], [1, 0.6, 0.6], [0, 0, Math.PI]);
+    mouth.rotation.set(0.12, 0, Math.PI);
+    const hair = new THREE.Mesh(new THREE.SphereGeometry(1, 32, 16, 0, Math.PI * 2, 0, 1.2), M.hair);
+    hair.scale.set(0.1, 0.122, 0.106); hair.rotation.x = -0.45; head.add(hair);
+    // arms + hands
+    this.rigs = {}; this.probe = {}; this.arms = {};
+    for (const s of ['R', 'L']) {
+      const sg = s === 'R' ? 1 : -1;
+      this.rigs[s] = makeHand(sg, M); scene.add(this.rigs[s].root);
+      this.probe[s] = makeHand(sg, M);
+      const limb = (rb, rt, mat) => { const m = new THREE.Mesh(new THREE.CylinderGeometry(rt, rb, 1, 20).translate(0, 0.5, 0), mat); scene.add(m); return m; };
+      const ball = (r, mat) => { const m = new THREE.Mesh(SPH, mat); m.scale.setScalar(r); scene.add(m); return m; };
+      const sh = ball(0.048, M.top); sh.position.set(SHOULDER[s].x * 0.94, SHOULDER[s].y, 0);
+      this.arms[s] = { upper: limb(0.044, 0.04, M.top), mid: limb(0.036, 0.034, M.skin), fore: limb(0.034, 0.026, M.skin), elbow: ball(0.034, M.skin), wristB: ball(0.026, M.skin) };
+    }
+    // contact rings + trails
+    const c = document.createElement('canvas'); c.width = c.height = 128;
+    const g = c.getContext('2d'), gr = g.createRadialGradient(64, 64, 20, 64, 64, 62);
+    gr.addColorStop(0, 'rgba(255,190,90,0)'); gr.addColorStop(0.55, 'rgba(255,190,90,0.0)'); gr.addColorStop(0.72, 'rgba(255,190,90,0.85)'); gr.addColorStop(1, 'rgba(255,190,90,0)');
+    g.fillStyle = gr; g.fillRect(0, 0, 128, 128);
+    const tex = new THREE.CanvasTexture(c); tex.colorSpace = THREE.SRGBColorSpace;
+    this.rings = [0, 1].map(() => {
+      const m = new THREE.Mesh(new THREE.PlaneGeometry(0.17, 0.17), new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false, opacity: 0 }));
+      m.visible = false; scene.add(m); return m;
+    });
+    this.trail = {};
+    for (const s of ['R', 'L']) {
+      const N = 70, geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(N * 3), 3));
+      geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(N * 4), 4));
+      const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false }));
+      line.frustumCulled = false; scene.add(line);
+      this.trail[s] = { pts: [], line, N };
+    }
   }
 
   resize() {
-    if (!this.canvas) return;
-    const rect = this.canvas.parentElement ? this.canvas.parentElement.getBoundingClientRect() : { width: 480, height: 380 };
-    this.canvas.width = rect.width || 480;
-    this.canvas.height = Math.max(340, rect.height || 380);
-    this.draw();
+    if (!this.ok) return;
+    const c = this.canvas, p = c.parentElement;
+    const w = c.clientWidth || (p && p.clientWidth) || 480, h = c.clientHeight || (p && p.clientHeight) || 380;
+    this.gl.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.gl.setSize(w, h, false);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this._cam(true);
+    this.gl.render(this.scene, this.camera);
   }
 
-  setSpeed(speed) {
-    this.animationSpeed = Math.max(0.25, Math.min(2.0, speed));
+  _cam(snap) {
+    const v = this.view;
+    v.cur = snap || this.reduced ? v.target : v.cur + (v.target - v.cur) * 0.14;
+    const th = Math.tan((this.camera.fov * D2R) / 2);
+    const zt = this.zt || 1;
+    this.zoom = snap || this.reduced || !this.zoom ? zt : this.zoom + (zt - this.zoom) * 0.1;
+    const dist = Math.max(0.47 / th, 0.5 / (th * this.camera.aspect)) * this.zoom;
+    let c = new V3(0, 0.42 + (this.zoom - 1) * 0.5, 0.05), dd = dist;
+    if (this.focus) { c = this.focus.c; dd = this.focus.d; }
+    this.camera.position.set(c.x + Math.sin(v.cur) * dd, c.y, c.z + Math.cos(v.cur) * dd);
+    this.camera.lookAt(c);
   }
 
-  playSign(signId, onComplete = null) {
-    const sign = typeof signId === 'string' ? getTslSignById(signId) : signId;
-    if (!sign) return;
+  setView(name) { this.view.target = name === 'side' ? -50 * D2R : 0; if (this.mode === 'frozen') this._cam(true); }
+  // dev: close-up on a point (null = normal framing)
+  focusOn(x, y, z, d) { this.focus = x === undefined ? null : { c: new V3(x, y, z), d }; this._cam(true); this.gl.render(this.scene, this.camera); }
+  setSpeed(x) { this.speed = clamp(+x || 1, 0.25, 2); }
 
-    this.currentSign = sign;
-    this.signSequence = [sign];
-    this.sequenceIndex = 0;
-    this.isPlaying = true;
-    this.onSequenceComplete = onComplete;
-
-    this.executeCurrentSignKeyframes();
-  }
-
-  playSequence(signIds, onStep = null, onComplete = null) {
-    const signs = signIds.map(id => typeof id === 'string' ? getTslSignById(id) : id).filter(Boolean);
-    if (signs.length === 0) return;
-
-    this.signSequence = signs;
-    this.sequenceIndex = 0;
-    this.isPlaying = true;
-    this.onSequenceStep = onStep;
-    this.onSequenceComplete = onComplete;
-
-    this.playNextInSequence();
-  }
-
-  playNextInSequence() {
-    if (this.sequenceIndex >= this.signSequence.length) {
-      this.isPlaying = false;
-      this.currentSign = null;
-      this.animateTo(this.getDefaultState(), 500);
-      if (this.onSequenceComplete) this.onSequenceComplete();
-      return;
-    }
-
-    const sign = this.signSequence[this.sequenceIndex];
-    this.currentSign = sign;
-    if (this.onSequenceStep) this.onSequenceStep(sign, this.sequenceIndex, this.signSequence.length);
-
-    this.executeCurrentSignKeyframes(() => {
-      this.sequenceIndex++;
-      setTimeout(() => {
-        this.playNextInSequence();
-      }, 400 / this.animationSpeed);
-    });
-  }
-
-  executeCurrentSignKeyframes(onDone = null) {
-    if (!this.currentSign) {
-      if (onDone) onDone();
-      return;
-    }
-
-    const poses = this.getSignPoseKeyframes(this.currentSign.id);
-    let poseIdx = 0;
-
-    const playNextPose = () => {
-      if (!this.isPlaying || poseIdx >= poses.length) {
-        if (onDone) onDone();
-        return;
-      }
-
-      const pose = poses[poseIdx];
-      const duration = (pose.duration || 450) / this.animationSpeed;
-
-      // Spawn visual ripple if pose triggers impact or pulse
-      if (pose.state.pulseGlow > 0.5) {
-        this.addRipple(pose.state.rightHand.x, pose.state.rightHand.y);
-      }
-
-      this.animateTo(pose.state, duration, () => {
-        poseIdx++;
-        setTimeout(playNextPose, 80 / this.animationSpeed);
-      });
-    };
-
-    playNextPose();
-  }
-
-  animateTo(targetState, durationMs, onComplete = null) {
-    this.prevState = JSON.parse(JSON.stringify(this.avatarState));
-    this.targetState = targetState;
-    this.transitionDuration = durationMs;
-    this.animationStartTime = performance.now();
-    this.transitionProgress = 0.0;
-    this.currentPoseOnComplete = onComplete;
-  }
-
-  startRenderLoop() {
-    const loop = (timestamp) => {
-      this.update(timestamp);
-      this.draw();
-      this.currentFrameId = requestAnimationFrame(loop);
-    };
-    this.currentFrameId = requestAnimationFrame(loop);
-  }
-
-  update(timestamp) {
-    this.animTime = timestamp;
-
-    if (this.transitionProgress < 1.0) {
-      const elapsed = timestamp - this.animationStartTime;
-      this.transitionProgress = Math.min(1.0, elapsed / Math.max(1, this.transitionDuration));
-
-      // Ease-in-out cubic interpolation
-      const t = this.transitionProgress < 0.5
-        ? 4 * this.transitionProgress * this.transitionProgress * this.transitionProgress
-        : 1 - Math.pow(-2 * this.transitionProgress + 2, 3) / 2;
-
-      this.avatarState = this.interpolateStates(this.prevState, this.targetState, t);
-
-      if (this.transitionProgress >= 1.0 && this.currentPoseOnComplete) {
-        const cb = this.currentPoseOnComplete;
-        this.currentPoseOnComplete = null;
-        cb();
-      }
-    } else if (!this.isPlaying) {
-      // Gentle idle floating micro-motion for natural visual readiness
-      const float = Math.sin(timestamp * 0.002) * 4;
-      const def = this.getDefaultState();
-      this.avatarState.leftHand.y = def.leftHand.y + float;
-      this.avatarState.rightHand.y = def.rightHand.y - float;
-    }
-
-    // Update ripples
-    this.motionRipples = this.motionRipples.filter(r => {
-      r.radius += 2.5;
-      r.alpha -= 0.035;
-      return r.alpha > 0;
-    });
-  }
-
-  addRipple(x, y) {
-    this.motionRipples.push({ x, y, radius: 10, alpha: 0.8 });
-  }
-
-  interpolateStates(s1, s2, t) {
-    const lerp = (a, b, f) => a + (b - a) * f;
-    const lerpArray = (a1, a2, f) => {
-      const len = Math.max(a1 ? a1.length : 0, a2 ? a2.length : 0);
-      const res = [];
-      for (let i = 0; i < len; i++) {
-        const v1 = a1 && a1[i] !== undefined ? a1[i] : 0;
-        const v2 = a2 && a2[i] !== undefined ? a2[i] : v1;
-        res.push(lerp(v1, v2, f));
-      }
-      return res;
-    };
-
-    const interpHand = (h1, h2) => ({
-      visible: t > 0.5 ? h2.visible : h1.visible,
-      x: lerp(h1.x, h2.x, t),
-      y: lerp(h1.y, h2.y, t),
-      rotation: lerp(h1.rotation, h2.rotation, t),
-      scale: lerp(h1.scale || 1.0, h2.scale || 1.0, t),
-      palmFacing: t > 0.5 ? h2.palmFacing : h1.palmFacing,
-      pattern: t > 0.5 ? h2.pattern : h1.pattern,
-      curl: lerpArray(h1.curl, h2.curl, t),
-      spread: lerpArray(h1.spread, h2.spread, t)
-    });
-
+  // ---- compile poses -> timelines
+  _compile(hk, s) {
+    if (hk === 'rest') hk = REST[s];
+    const sh = typeof hk.shape === 'string' ? SHAPES[hk.shape] || SHAPES.flat : hk.shape;
+    const shape = shapeToArr(sh), rig = this.probe[s];
+    poseHand(rig, shape);
+    rig.root.position.set(0, 0, 0); rig.root.quaternion.identity();
+    const ref = hk.ref || 'palm';
     return {
-      leftHand: interpHand(s1.leftHand, s2.leftHand),
-      rightHand: interpHand(s1.rightHand, s2.rightHand),
-      motionType: t > 0.5 ? s2.motionType : s1.motionType,
-      motionProgress: lerp(s1.motionProgress || 0, s2.motionProgress || 0, t),
-      highlightRegion: t > 0.5 ? s2.highlightRegion : s1.highlightRegion,
-      pulseGlow: lerp(s1.pulseGlow || 0, s2.pulseGlow || 0, t),
-      signNameTa: s2.signNameTa || s1.signNameTa,
-      signNameEn: s2.signNameEn || s1.signNameEn,
-      handshapeDesc: s2.handshapeDesc || s1.handshapeDesc,
-      activeHand: s2.activeHand || s1.activeHand,
-      motionArrow: t > 0.5 ? s2.motionArrow : s1.motionArrow
+      hk, s, shape, ref, refLocal: refPos(rig, ref, new V3()),
+      off: new V3(...(hk.off || [0, 0, 0])), elbow: new V3(...(hk.elbow || DEFAULT_ELBOW[s])).normalize(),
     };
   }
 
-  // ==========================================================================
-  // MASTER DRAWING ROUTINE (Hands-Only Sign Language Stage)
-  // ==========================================================================
-  draw() {
-    if (!this.ctx || !this.canvas) return;
-
-    const w = this.canvas.width;
-    const h = this.canvas.height;
-    const cx = w / 2;
-    const cy = h / 2 - 10;
-
-    this.ctx.clearRect(0, 0, w, h);
-
-    // 1. Futuristic Clinical Grid & Ambient Glow Background
-    this.drawBackground(w, h, cx, cy);
-
-    const s = this.avatarState;
-
-    this.ctx.save();
-    this.ctx.translate(cx, cy);
-
-    // 2. Signing Stage Center Guide & Depth Glow
-    this.drawSigningStageGuide();
-
-    // 3. Motion Ripples
-    for (const r of this.motionRipples) {
-      this.ctx.save();
-      this.ctx.strokeStyle = `rgba(56, 189, 248, ${r.alpha})`;
-      this.ctx.lineWidth = 2;
-      this.ctx.beginPath();
-      this.ctx.arc(r.x, r.y, r.radius, 0, Math.PI * 2);
-      this.ctx.stroke();
-      this.ctx.restore();
+  _anchor(spec, ctx) {
+    const st = ANCHORS[spec];
+    if (st) return { p: new V3(...st.p), n: new V3(...(st.n || [0, 0, 1])).normalize() };
+    const [name, fs] = spec.split(':'), f = fs === undefined ? 0.5 : +fs, L = ctx.L || this.restL;
+    if (name === 'forearmL' || name === 'upperArmL') {
+      const a = name === 'forearmL' ? L.elbow : SHOULDER.L, b = name === 'forearmL' ? L.wrist : L.elbow;
+      const d = b.clone().sub(a).normalize(), p = a.clone().lerp(b, f);
+      const ref = name === 'forearmL' ? new V3(0, 1, 0) : new V3(1, 0, 0);
+      let n = ref.clone().addScaledVector(d, -ref.dot(d));
+      if (n.lengthSq() < 0.1) n = new V3(0, 0, 1).addScaledVector(d, -d.z);
+      n.normalize();
+      return { p: p.addScaledVector(n, name === 'forearmL' ? 0.028 : 0.043), n };
     }
-
-    // 4. Draw Left Hand (if visible)
-    if (s.leftHand.visible) {
-      this.drawArticulatedHand(s.leftHand, -1);
-    }
-
-    // 5. Draw Right Hand (if visible)
-    if (s.rightHand.visible) {
-      this.drawArticulatedHand(s.rightHand, 1);
-    }
-
-    // 6. Draw Motion Arrow / Trajectory Arcs
-    if (s.motionArrow) {
-      this.drawMotionArrow(s.motionArrow);
-    }
-
-    this.ctx.restore();
-
-    // 7. Top & Bottom In-Canvas HUD Telemetry Badges
-    this.drawInCanvasHud(w, h, s);
+    if (name === 'palmL') return { p: L.palmP.clone(), n: L.palmN.clone() };
+    return { p: L.tip.clone(), n: new V3(0, 1, 0) };
   }
 
-  drawBackground(w, h, cx, cy) {
-    // Deep radial spotlight
-    const grad = this.ctx.createRadialGradient(cx, cy, 20, cx, cy, Math.max(w, h) * 0.7);
-    grad.addColorStop(0, 'rgba(14, 165, 233, 0.12)');
-    grad.addColorStop(0.6, 'rgba(15, 23, 42, 0.85)');
-    grad.addColorStop(1, '#090d16');
-    this.ctx.fillStyle = grad;
-    this.ctx.fillRect(0, 0, w, h);
-
-    // Subtle clinical coordinate grid
-    this.ctx.save();
-    this.ctx.strokeStyle = 'rgba(56, 189, 248, 0.05)';
-    this.ctx.lineWidth = 1;
-    const gridSize = 32;
-    for (let x = 0; x < w; x += gridSize) {
-      this.ctx.beginPath();
-      this.ctx.moveTo(x, 0);
-      this.ctx.lineTo(x, h);
-      this.ctx.stroke();
-    }
-    for (let y = 0; y < h; y += gridSize) {
-      this.ctx.beginPath();
-      this.ctx.moveTo(0, y);
-      this.ctx.lineTo(w, y);
-      this.ctx.stroke();
-    }
-    this.ctx.restore();
+  _resolve(c, ctx) {
+    const s = c.s === 'R' ? 1 : -1, a = this._anchor(c.hk.at, ctx);
+    const Z = dirVec(c.hk.palm, s, a.n, new V3()).normalize();
+    const F = dirVec(c.hk.fing, s, a.n, new V3());
+    const Y = F.addScaledVector(Z, -F.dot(Z));
+    if (Y.lengthSq() < 1e-6) Y.set(Z.y || 0.001, -Z.x, 0).addScaledVector(Z, 0);
+    Y.normalize();
+    const X = new V3().crossVectors(Y, Z);
+    const quat = new Q4().setFromRotationMatrix(new M4().makeBasis(X, Y, Z));
+    const target = a.p.add(c.off);
+    return { wrist: target.sub(c.refLocal.clone().applyQuaternion(quat)), quat, shape: c.shape, elbow: c.elbow, ref: c.ref };
   }
 
-  drawSigningStageGuide() {
-    this.ctx.save();
-    // High-Tech Hand Gesture Targeting Frame (Corner Brackets)
-    const bw = 150;
-    const bh = 120;
-    const cl = 18;
-    this.ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
-    this.ctx.lineWidth = 2;
-
-    // Top-Left corner
-    this.ctx.beginPath();
-    this.ctx.moveTo(-bw, -bh + cl);
-    this.ctx.lineTo(-bw, -bh);
-    this.ctx.lineTo(-bw + cl, -bh);
-    this.ctx.stroke();
-
-    // Top-Right corner
-    this.ctx.beginPath();
-    this.ctx.moveTo(bw - cl, -bh);
-    this.ctx.lineTo(bw, -bh);
-    this.ctx.lineTo(bw, -bh + cl);
-    this.ctx.stroke();
-
-    // Bottom-Left corner
-    this.ctx.beginPath();
-    this.ctx.moveTo(-bw, bh - cl);
-    this.ctx.lineTo(-bw, bh);
-    this.ctx.lineTo(-bw + cl, bh);
-    this.ctx.stroke();
-
-    // Bottom-Right corner
-    this.ctx.beginPath();
-    this.ctx.moveTo(bw - cl, bh);
-    this.ctx.lineTo(bw, bh);
-    this.ctx.lineTo(bw, bh - cl);
-    this.ctx.stroke();
-
-    // Center crosshair
-    this.ctx.strokeStyle = 'rgba(56, 189, 248, 0.25)';
-    this.ctx.beginPath();
-    this.ctx.moveTo(-10, 0);
-    this.ctx.lineTo(10, 0);
-    this.ctx.moveTo(0, -10);
-    this.ctx.lineTo(0, 10);
-    this.ctx.stroke();
-
-    // Stage Label
-    this.ctx.fillStyle = 'rgba(56, 189, 248, 0.6)';
-    this.ctx.font = 'bold 9px "Plus Jakarta Sans", sans-serif';
-    this.ctx.textAlign = 'center';
-    this.ctx.fillText('TSL / ISL PURE HAND SIGN STAGE', 0, bh + 18);
-    this.ctx.restore();
+  _signTimeline(keys) {
+    const tracks = { R: [], L: [] };
+    for (const s of ['R', 'L']) {
+      let cur = this._compile('rest', s);
+      for (const kf of keys) {
+        const explicit = kf[s] !== undefined && kf[s] !== null;
+        if (explicit) cur = this._compile(kf[s], s);
+        tracks[s].push({ t: kf.t, c: cur, ease: kf.ease, circle: explicit ? cur.hk.circle : null });
+      }
+    }
+    const dur = keys[keys.length - 1].t;
+    const cons = keys.map((kf) => (kf.contact ? [].concat(kf.contact) : []));
+    const seg = (tr, t) => {
+      t = clamp(t, 0, dur); let i = 0;
+      while (i < tr.length - 2 && t >= tr[i + 1].t) i++;
+      const A = tr[i], B = tr[Math.min(i + 1, tr.length - 1)];
+      const u = B.t > A.t ? clamp((t - A.t) / (B.t - A.t), 0, 1) : 1;
+      return { i, A, B, u, w: A.ease === 'lin' ? u : smooth(u) };
+    };
+    return {
+      dur,
+      hand: (s, t, ctx) => {
+        const { A, B, u, w } = seg(tracks[s], t);
+        const sa = this._resolve(A.c, ctx), sb = A.c === B.c ? sa : this._resolve(B.c, ctx);
+        const out = blend(sa, sb, w);
+        if (A.circle) {
+          const [ax, ay] = PLANES[A.circle.plane || 'xy'], th = 2 * Math.PI * A.circle.turns * u, r = A.circle.r;
+          out.wrist.addScaledVector(new V3(...ax), r * (Math.cos(th) - 1)).addScaledVector(new V3(...ay), r * Math.sin(th));
+        }
+        return out;
+      },
+      contacts: (t) => {
+        const { i, w } = seg(tracks.R, t), a = cons[i], b = cons[Math.min(i + 1, cons.length - 1)], r = [];
+        for (const n of new Set([...a, ...b])) r.push({ name: n, a: (a.includes(n) ? 1 - w : 0) + (b.includes(n) ? w : 0) });
+        return r;
+      },
+    };
   }
 
-  // ==========================================================================
-  // ARTICULATED 3D ANATOMICAL HAND ENGINE (True Kinematic Hand Anatomy)
-  // ==========================================================================
-  drawArticulatedHand(hand, side) {
-    this.ctx.save();
-    this.ctx.translate(hand.x, hand.y);
-    this.ctx.scale(hand.scale || 1.0, hand.scale || 1.0);
-    this.ctx.rotate((hand.rotation * Math.PI) / 180);
+  // Retarget a recorded clip (MediaPipe pose + hand landmarks) onto the rig.
+  _clipTimeline(clip) {
+    const asp = clip.aspect || 1, fr = clip.frames || [], t0 = fr.length ? fr[0].t : 0;
+    const prev = { R: null, L: null }, frames = [];
+    const sm = (a, b, k) => (a && b ? blend(a, b, k) : b);
+    for (const f of fr) {
+      const P = f.pose;
+      if (!P || P.length < 17) continue;
+      const X = (p) => p.x * asp;
+      const sw = Math.hypot(X(P[11]) - X(P[12]), P[11].y - P[12].y) || 0.2, k = 0.4 / Math.max(sw, 0.02);
+      const mx = (X(P[11]) + X(P[12])) / 2, my = (P[11].y + P[12].y) / 2, mz = ((P[11].z || 0) + (P[12].z || 0)) / 2;
+      const world = (p) => new V3((X(p) - mx) * k, 0.485 - (p.y - my) * k, clamp(-((p.z || 0) - mz) * asp * k, -0.05, 0.5));
+      const entry = { t: f.t - t0, R: null, L: null };
+      const used = new Set();
+      for (const hd of f.hands || []) {
+        if (!hd.image || !hd.world || hd.image.length < 21) continue;
+        const dR = Math.hypot(X(hd.image[0]) - X(P[16]), hd.image[0].y - P[16].y), dL = Math.hypot(X(hd.image[0]) - X(P[15]), hd.image[0].y - P[15].y);
+        const s = dR <= dL ? 'R' : 'L';
+        if (used.has(s)) continue;
+        used.add(s);
+        const wi = s === 'R' ? 16 : 15, ei = s === 'R' ? 14 : 13, sg = s === 'R' ? 1 : -1;
+        const w = hd.world.map((p) => new V3(p.x, -p.y, -p.z));
+        const sub = (a, b) => w[a].clone().sub(w[b]);
+        const Y = sub(9, 0).normalize();
+        let Xa = (s === 'R' ? sub(5, 17) : sub(17, 5)); Xa.addScaledVector(Y, -Xa.dot(Y)).normalize();
+        const Z = new V3().crossVectors(Xa, Y).normalize();
+        const quat = new Q4().setFromRotationMatrix(new M4().makeBasis(Xa, Y, Z));
+        const ang = (u, v) => Math.acos(clamp(u.clone().normalize().dot(v.clone().normalize()), -1, 1));
+        const shape = new Float32Array(20), bases = [1, 5, 9, 13, 17];
+        bases.forEach((b, fi) => {
+          const b0 = sub(b, 0), b1 = sub(b + 1, b), b2 = sub(b + 2, b + 1), b3 = sub(b + 3, b + 2);
+          const mx2 = fi === 0 ? MAXT : MAXF;
+          [ang(b0, b1), ang(b1, b2), ang(b2, b3)].forEach((a, j) => { shape[fi * 3 + j] = clamp(a / mx2[j], 0, 1); });
+          if (fi === 0) shape[15] = clamp(ang(b1, Y) / D2R, 0, 70);
+          else {
+            const T = Xa.clone().multiplyScalar(s === 'R' ? 1 : -1), lat = Math.atan2(b1.dot(T), b1.dot(Y)) / D2R;
+            shape[15 + fi] = clamp(lat * (fi <= 2 ? 1 : -1), -25, 35);
+          }
+        });
+        const sh = SHOULDER[s];
+        const elbow = world(P[ei]).sub(sh); if (elbow.lengthSq() < 1e-4) elbow.copy(DEFAULT_ELBOW[s]);
+        let st = { wrist: world(P[wi]), quat, shape, elbow: elbow.normalize(), ref: 'wrist' };
+        if (sg && prev[s]) st = (() => { const o = sm(prev[s], st, 0.6); return o; })();
+        prev[s] = cloneState(st); entry[s] = st;
+      }
+      frames.push(entry);
+    }
+    const dur = frames.length ? frames[frames.length - 1].t + 400 : 0;
+    const restS = (s, ctx) => this._resolve(this._compile('rest', s), ctx);
+    return {
+      dur,
+      hand: (s, t, ctx) => {
+        let i = 0;
+        while (i < frames.length - 2 && t >= frames[i + 1].t) i++;
+        const A = frames[i], B = frames[Math.min(i + 1, frames.length - 1)];
+        if (!A || !A[s] || !B[s]) return restS(s, ctx);
+        return blend(A[s], B[s], B.t > A.t ? clamp((t - A.t) / (B.t - A.t), 0, 1) : 1);
+      },
+      contacts: () => [],
+    };
+  }
 
-    const isDorsal = hand.palmFacing === 'back';
+  // ---- per-frame solve
+  _solve(s, st, ctx) {
+    const rig = this.rigs[s], arm = this.arms[s], sh = SHOULDER[s];
+    poseHand(rig, st.shape);
+    rig.root.quaternion.copy(st.quat);
+    const w = st.wrist.clone();
+    w.set(clamp(w.x, -0.55, 0.55), Math.min(w.y, 1.0), Math.min(w.z, 0.62));
+    rig.root.position.copy(w);
+    // keep hand, fingertips and wrist outside head/torso/neck
+    const probes = [['wrist', 0.024], ['palm', 0.004], ['back', 0.004], ['knuckle', 0.006], ['tips', 0.004], ['thumb', 0.004], ['index', 0.004], ['middle', 0.004]];
+    const p = new V3(), q = new V3(), push = new V3(); let best = 0;
+    for (const [n, m] of probes) {
+      refPos(rig, n, p); q.copy(p); pushOut(q, m);
+      const d = q.distanceToSquared(p);
+      if (d > best) { best = d; push.copy(q).sub(p); }
+    }
+    if (best > 0) { w.add(push); rig.root.position.copy(w); }
+    const out = { wrist: new V3(), elbow: new V3() };
+    ik(sh, w, st.elbow, out);
+    rig.root.position.copy(out.wrist);
+    rig.root.updateMatrixWorld(true);
+    // limb meshes
+    const place = (m, a, b) => { const d = b.clone().sub(a), len = d.length(); m.position.copy(a); m.quaternion.setFromUnitVectors(new V3(0, 1, 0), d.divideScalar(len || 1)); m.scale.set(1, len, 1); };
+    const cut = sh.clone().lerp(out.elbow, 0.86); place(arm.upper, sh, cut); place(arm.mid, cut, out.elbow); place(arm.fore, out.elbow, out.wrist);
+    arm.elbow.position.copy(out.elbow); arm.wristB.position.copy(out.wrist);
+    const palmP = refPos(rig, 'palm', new V3());
+    ctx[s] = { elbow: out.elbow, wrist: out.wrist, palmP, palmN: new V3(0, 0, 1).applyQuaternion(st.quat), tip: refPos(rig, 'index', new V3()) };
+    ctx[s + 'ref'] = refPos(rig, st.ref === 'wrist' ? 'palm' : st.ref, new V3());
+  }
 
-    // 1. Pure Anatomical Carpal Wrist Base
-    this.drawForearm(side);
-
-    // 2. Palm Body (High-Definition Anatomical Volume with Thenar/Hypothenar pads)
-    this.drawPalmBody(isDorsal, side);
-
-    // 3. 5 Articulated Fingers (Thumb, Index, Middle, Ring, Pinky)
-    // Enlarged, high-contrast anatomical knuckle anchors
-    const knuckleAnchors = [
-      { id: 'thumb',  x: side * -28, y: 16,  len: [26, 20, 16], width: 14.5, baseAngle: side * -42 },
-      { id: 'index',  x: side * -18, y: -30, len: [32, 24, 18], width: 13.5, baseAngle: side * -12 },
-      { id: 'middle', x: side * -4,  y: -36, len: [36, 26, 20], width: 13.5, baseAngle: 0 },
-      { id: 'ring',   x: side * 10,  y: -33, len: [32, 24, 18], width: 12.5, baseAngle: side * 12 },
-      { id: 'pinky',  x: side * 24,  y: -26, len: [24, 18, 14], width: 11.0, baseAngle: side * 24 }
-    ];
-
-    const landmarks = [{ x: 0, y: 46 }]; // Landmark 0: Carpal Wrist
-
-    // Render Fingers: In a fist/pinch, draw thumb last so it folds over the knuckles
-    const isThumbCurled = (hand.curl && hand.curl[0] >= 0.35) || hand.pattern === 'fist' || hand.pattern === 'pinch';
-    const fingersToDraw = isThumbCurled 
-      ? [knuckleAnchors[1], knuckleAnchors[2], knuckleAnchors[3], knuckleAnchors[4], knuckleAnchors[0]]
-      : knuckleAnchors;
-
-    fingersToDraw.forEach(finger => {
-      const idx = knuckleAnchors.indexOf(finger);
-      const curl = Math.max(0, Math.min(1.0, hand.curl[idx] || 0));
-      const spreadDeg = (hand.spread[idx] !== undefined ? hand.spread[idx] : finger.baseAngle);
-      const fingerLandmarks = this.drawPhalanxSegmentedFinger(finger, curl, spreadDeg, isDorsal, side);
-      landmarks.push(...fingerLandmarks);
+  _compute(tl, t) {
+    const ctx = {};
+    if (!this.restL) { this.restL = { elbow: new V3(0.26, 0.22, -0.02), wrist: new V3(0.24, -0.03, 0.03), palmP: new V3(0.24, -0.08, 0.03), palmN: new V3(-1, 0, 0), tip: new V3(0.24, -0.25, 0.03) }; }
+    for (const s of ['L', 'R']) {
+      let st = tl.hand(s, Math.max(t, 0), ctx);
+      if (t < 0 && this.snap) st = blend(this.snap[s], st, smooth(clamp((t + this.trans) / this.trans, 0, 1)));
+      this.cur[s] = st;
+      this._solve(s, st, ctx);
+    }
+    this.ctx = ctx;
+    // contact rings
+    const cs = t < 0 ? [] : tl.contacts(t);
+    this.rings.forEach((r, i) => {
+      const c = cs[i];
+      if (!c || c.a < 0.02) { r.visible = false; return; }
+      const a = this._anchor(c.name, ctx);
+      r.visible = true;
+      r.position.copy(a.p).addScaledVector(a.n, 0.006);
+      r.quaternion.setFromUnitVectors(new V3(0, 0, 1), a.n);
+      r.material.opacity = 0.9 * c.a;
+      r.scale.setScalar(this.reduced ? 1 : 1 + 0.07 * Math.sin(this.animTime * 7));
     });
-
-    // 4. Specialized Mudra Visuals (Medicine Pill, Syringe, ECG Heartbeat, Scan Reticle)
-    if (hand.pattern === 'pinch' || this.currentSign?.id === 'medicine_tablet') {
-      this.drawMedicinePillHeld(side);
-    } else if (this.currentSign?.id === 'injection') {
-      this.drawSyringeApparatus(side);
-    } else if (this.currentSign?.id === 'chest_pain') {
-      this.drawCardiacPulseRings(side);
-    } else if (this.currentSign?.id === 'where_is_pain') {
-      this.drawPainTargetReticle(side);
-    } else if (this.currentSign?.id === 'fever') {
-      this.drawThermalShimmerWaves(side);
-    }
-
-    // 5. Landmark Skeleton Tracker (Luminous MediaPipe 21 Joints)
-    this.drawLandmarkOverlay(landmarks);
-
-    // 6. Hand Side & Mudra Indicator Label
-    this.ctx.fillStyle = side === 1 ? '#38bdf8' : '#a5b4fc';
-    this.ctx.font = 'bold 10px "Plus Jakarta Sans", sans-serif';
-    this.ctx.textAlign = 'center';
-    this.ctx.shadowColor = 'rgba(0,0,0,0.8)';
-    this.ctx.shadowBlur = 4;
-    this.ctx.fillText(side === 1 ? 'RIGHT HAND (வலது கை)' : 'LEFT HAND (இடது கை)', 0, 68);
-    this.ctx.shadowBlur = 0;
-
-    this.ctx.restore();
-  }
-
-  drawForearm(side) {
-    this.ctx.save();
-    // Anatomical Carpal Wrist base - zero forearm, zero body
-    this.ctx.strokeStyle = '#0284c7';
-    this.ctx.lineWidth = 2.5;
-    this.ctx.beginPath();
-    this.ctx.moveTo(side * -24, 46);
-    this.ctx.quadraticCurveTo(0, 50, side * 24, 46);
-    this.ctx.stroke();
-    this.ctx.restore();
-  }
-
-  drawPalmBody(isDorsal, side) {
-    this.ctx.save();
-
-    // 3D Contoured Palm Gradient - High Contrast & Radiant
-    const palmGrad = this.ctx.createRadialGradient(-6 * side, -8, 8, 0, 4, 52);
-    if (isDorsal) {
-      palmGrad.addColorStop(0, '#bae6fd');
-      palmGrad.addColorStop(0.35, '#38bdf8');
-      palmGrad.addColorStop(0.8, '#0284c7');
-      palmGrad.addColorStop(1.0, '#0369a1');
-    } else {
-      palmGrad.addColorStop(0, '#ffffff');
-      palmGrad.addColorStop(0.25, '#bae6fd');
-      palmGrad.addColorStop(0.65, '#38bdf8');
-      palmGrad.addColorStop(1.0, '#0284c7');
-    }
-
-    this.ctx.fillStyle = palmGrad;
-    this.ctx.strokeStyle = '#024e75';
-    this.ctx.lineWidth = 3.2;
-    this.ctx.lineCap = 'round';
-    this.ctx.lineJoin = 'round';
-    this.ctx.shadowColor = 'rgba(56, 189, 248, 0.4)';
-    this.ctx.shadowBlur = 12;
-
-    // Anatomical Palm Contour: Wrist base -> Hypothenar -> Knuckles -> Thenar -> Wrist
-    this.ctx.beginPath();
-    this.ctx.moveTo(side * -24, 46); // Wrist thumb side
-    // Thenar pad curve
-    this.ctx.quadraticCurveTo(side * -40, 24, side * -32, 0);
-    // Index knuckle base
-    this.ctx.lineTo(side * -26, -30);
-    // Knuckle arch
-    this.ctx.quadraticCurveTo(0, -42, side * 30, -26);
-    // Hypothenar curve (pinky side)
-    this.ctx.quadraticCurveTo(side * 36, 18, side * 24, 46);
-    this.ctx.closePath();
-    this.ctx.fill();
-    this.ctx.stroke();
-
-    // Palm Interior Markings
-    if (!isDorsal) {
-      // Palmar Lines (Heart, Head, Life lines)
-      this.ctx.strokeStyle = 'rgba(2, 78, 117, 0.55)';
-      this.ctx.lineWidth = 1.8;
-
-      // Heart Line
-      this.ctx.beginPath();
-      this.ctx.moveTo(side * 24, -16);
-      this.ctx.quadraticCurveTo(side * 4, -22, side * -16, -10);
-      this.ctx.stroke();
-
-      // Head Line
-      this.ctx.beginPath();
-      this.ctx.moveTo(side * -24, 2);
-      this.ctx.quadraticCurveTo(side * -4, 0, side * 20, 8);
-      this.ctx.stroke();
-
-      // Life Line (surrounding thenar pad)
-      this.ctx.beginPath();
-      this.ctx.moveTo(side * -24, 4);
-      this.ctx.quadraticCurveTo(side * -10, 22, side * -6, 42);
-      this.ctx.stroke();
-
-      // Thenar Eminence (Thumb Muscle Glow)
-      this.ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
-      this.ctx.beginPath();
-      this.ctx.ellipse(side * -18, 22, 12, 16, (side * 20 * Math.PI) / 180, 0, Math.PI * 2);
-      this.ctx.fill();
-    } else {
-      // Dorsal Tendon Lines extending toward knuckles
-      this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.45)';
-      this.ctx.lineWidth = 2.0;
-      [-18, -4, 10, 22].forEach(kx => {
-        this.ctx.beginPath();
-        this.ctx.moveTo(0, 42);
-        this.ctx.lineTo(side * kx, -26);
-        this.ctx.stroke();
+    // fading trail of the moving hand
+    for (const s of ['R', 'L']) {
+      const T = this.trail[s];
+      if (this.reduced) { T.line.visible = false; continue; }
+      const pos = ctx[s + 'ref'];
+      const last = T.pts[T.pts.length - 1];
+      if (last && last.p.distanceTo(pos) > 0.15) T.pts.length = 0;
+      T.pts.push({ p: pos.clone(), t: this.animTime });
+      while (T.pts.length > T.N || (T.pts.length && this.animTime - T.pts[0].t > 0.7)) T.pts.shift();
+      const P = T.line.geometry.attributes.position, C = T.line.geometry.attributes.color;
+      T.pts.forEach((q, i) => {
+        P.setXYZ(i, q.p.x, q.p.y, q.p.z);
+        const a = clamp(1 - (this.animTime - q.t) / 0.7, 0, 1);
+        C.setXYZW(i, 1, 0.75, 0.35, a * a * 0.85);
       });
+      T.line.geometry.setDrawRange(0, T.pts.length);
+      P.needsUpdate = C.needsUpdate = true;
+      T.line.visible = T.pts.length > 1;
     }
-
-    this.ctx.restore();
   }
 
-  // Draw 3-Phalanx Anatomical Finger with True 2.5D Kinematic Bending
-  drawPhalanxSegmentedFinger(finger, curl, spreadDeg, isDorsal, side) {
-    const fingerLandmarks = [];
-    const baseRad = (spreadDeg * Math.PI) / 180;
-    const isThumb = finger.id === 'thumb';
+  // ---- playback
+  _items(ids) {
+    return ids.map((id) => (typeof id === 'string' ? getTslSignById(id) : id)).filter(Boolean);
+  }
+  _tlFor(item) {
+    if (item.clip) return this._clipTimeline(item.clip);
+    const clip = clipRegistry.get(item.sign.id);
+    if (clip) return this._clipTimeline(clip);
+    return this._signTimeline(SIGNS[item.sign.id]);
+  }
+  _begin(tl, trans) {
+    this.mode = 'live';
+    this.snap = { R: cloneState(this.cur.R), L: cloneState(this.cur.L) };
+    this.tl = tl; this.trans = trans; this.t = -trans;
+    if (tl === this.restTl) this.zt = 1;
+  }
+  _startItem() {
+    const it = this.items[this.idx];
+    this.currentSign = it.sign || null;
+    this.zt = WIDE.has(this.currentSign && this.currentSign.id) ? 1.3 : 1;
+    this.done = false;
+    this._begin(this._tlFor(it), TRANS);
+    if (this.onStep) this.onStep(it.sign, this.idx, this.items.length);
+  }
+  _play(items, onStep, onDone) {
+    if (!this.ok || !items.length) return;
+    this._last = { items, onStep, onDone };
+    this.items = items; this.idx = 0; this.onStep = onStep; this.onDone = onDone;
+    this._startItem();
+  }
+  playSign(id, onDone) {
+    const sign = typeof id === 'string' ? getTslSignById(id) : id;
+    if (!sign) return;
+    if (!SIGNS[sign.id] && !clipRegistry.has(sign.id)) { if (onDone) onDone(); return; }
+    this._play([{ sign }], null, onDone);
+  }
+  playSequence(ids, onStep, onDone) {
+    const items = this._items(ids).filter((sign) => SIGNS[sign.id] || clipRegistry.has(sign.id)).map((sign) => ({ sign }));
+    if (!items.length) { if (onDone) onDone(); return; }
+    this._play(items, onStep, onDone);
+  }
+  playClip(clip, onDone) {
+    this._play([{ sign: getTslSignById(clip.sign) || { id: clip.sign }, clip }], null, onDone);
+  }
+  replay() { if (this._last) this._play(this._last.items, this._last.onStep, this._last.onDone); }
+  setClips(obj) { setClips(obj); }
+  stop() {
+    if (!this.ok) return;
+    this.items = []; this.done = true; this.currentSign = null; this.onStep = this.onDone = null;
+    this._begin(this.restTl, REST_TRANS);
+  }
 
-    this.ctx.save();
-    this.ctx.translate(finger.x, finger.y);
-    fingerLandmarks.push({ x: finger.x, y: finger.y }); // Knuckle MCP
-
-    let p1End, p2End, p3End;
-
-    if (isThumb) {
-      // THUMB KINEMATICS
-      if (curl >= 0.45) {
-        // Thumb curled across palm / locked on fist
-        const tAngle1 = side * (25 * Math.PI / 180);
-        const tAngle2 = side * (55 * Math.PI / 180);
-        const tAngle3 = side * (85 * Math.PI / 180);
-
-        p1End = { x: Math.sin(tAngle1) * finger.len[0] * 0.9, y: Math.cos(tAngle1) * finger.len[0] * 0.6 };
-        p2End = { x: p1End.x + Math.sin(tAngle2) * finger.len[1] * 0.8, y: p1End.y + Math.cos(tAngle2) * finger.len[1] * 0.4 };
-        p3End = { x: p2End.x + Math.sin(tAngle3) * finger.len[2] * 0.7, y: p2End.y - Math.cos(tAngle3) * finger.len[2] * 0.2 };
-      } else {
-        // Open Thumb branching outward
-        const tAngle1 = baseRad;
-        const tAngle2 = baseRad + side * (-12 * Math.PI / 180);
-        const tAngle3 = baseRad + side * (-24 * Math.PI / 180);
-
-        p1End = { x: Math.sin(tAngle1) * finger.len[0], y: -Math.cos(tAngle1) * finger.len[0] };
-        p2End = { x: p1End.x + Math.sin(tAngle2) * finger.len[1], y: p1End.y - Math.cos(tAngle2) * finger.len[1] };
-        p3End = { x: p2End.x + Math.sin(tAngle3) * finger.len[2], y: p2End.y - Math.cos(tAngle3) * finger.len[2] };
-      }
-    } else {
-      // 4 FINGERS KINEMATICS
-      if (curl >= 0.7) {
-        // FULL FIST: Folded over palm in 2.5D
-        p1End = { x: Math.sin(baseRad) * 8, y: 16 };
-        p2End = { x: p1End.x, y: p1End.y + 14 };
-        p3End = { x: p1End.x - side * 2, y: p2End.y + 10 };
-      } else if (curl >= 0.3) {
-        // CLAW / PARTIAL BEND (Temple claw, stomach grip, pinch)
-        const bendFactor = curl;
-        const a1 = baseRad + side * (-18 * Math.PI / 180) * bendFactor;
-        const a2 = a1 + side * (-45 * Math.PI / 180) * bendFactor;
-        const a3 = a2 + side * (-65 * Math.PI / 180) * bendFactor;
-
-        const l1 = finger.len[0] * (1 - bendFactor * 0.15);
-        const l2 = finger.len[1] * (1 - bendFactor * 0.25);
-        const l3 = finger.len[2] * (1 - bendFactor * 0.35);
-
-        p1End = { x: Math.sin(a1) * l1, y: -Math.cos(a1) * l1 };
-        p2End = { x: p1End.x + Math.sin(a2) * l2, y: p1End.y - Math.cos(a2) * l2 };
-        p3End = { x: p2End.x + Math.sin(a3) * l3, y: p2End.y - Math.cos(a3) * l3 };
-      } else {
-        // FULL EXTENSION (Open palm, pointing index, V-sign)
-        p1End = { x: Math.sin(baseRad) * finger.len[0], y: -Math.cos(baseRad) * finger.len[0] };
-        p2End = { x: p1End.x + Math.sin(baseRad) * finger.len[1], y: p1End.y - Math.cos(baseRad) * finger.len[1] };
-        p3End = { x: p2End.x + Math.sin(baseRad) * finger.len[2], y: p2End.y - Math.cos(baseRad) * finger.len[2] };
-      }
+  // Freeze on a moment of a sign (ms into the sign) for screenshots / inspection.
+  seek(id, ms = 0) {
+    const sign = typeof id === 'string' ? getTslSignById(id) || { id } : id;
+    const tl = typeof id === 'object' && id.keys ? this._signTimeline(id.keys) : this._tlFor({ sign });
+    this.mode = 'frozen'; this.tl = tl; this.items = []; this.done = true; this.snap = null;
+    for (const s of ['R', 'L']) this.trail[s].pts.length = 0;
+    this.currentSign = sign; this.zt = WIDE.has(sign.id) ? 1.3 : 1;
+    for (let t = Math.max(0, ms - 600); ; t += 30) {
+      this.animTime = Math.min(t, ms) / 1000;
+      this._compute(tl, Math.min(t, ms));
+      if (t >= ms) break;
     }
+    this.t = ms;
+    this._cam(true);
+    this.gl.render(this.scene, this.camera);
+  }
+  // Dev helper: show one hand shape in front of the body.
+  showShape(name, palm = 'fwd', fing = 'up') {
+    this.seek({ keys: [{ t: 0, R: { at: 'highR', shape: name, palm, fing, off: [0.08, -0.55, 0.1] } }] }, 0);
+  }
 
-    // Segment 1: Proximal Phalanx
-    this.drawSegmentCapsule(0, 0, p1End.x, p1End.y, finger.width, finger.width * 0.9, isDorsal);
-    fingerLandmarks.push({ x: finger.x + p1End.x, y: finger.y + p1End.y }); // PIP
-
-    // Segment 2: Intermediate Phalanx
-    this.drawSegmentCapsule(p1End.x, p1End.y, p2End.x, p2End.y, finger.width * 0.88, finger.width * 0.78, isDorsal);
-    fingerLandmarks.push({ x: finger.x + p2End.x, y: finger.y + p2End.y }); // DIP
-
-    // Segment 3: Distal Phalanx & Fingertip Pad
-    this.drawSegmentCapsule(p2End.x, p2End.y, p3End.x, p3End.y, finger.width * 0.76, finger.width * 0.62, isDorsal);
-    fingerLandmarks.push({ x: finger.x + p3End.x, y: finger.y + p3End.y }); // Fingertip
-
-    // Fingertip Detail
-    this.drawFingertipDetail(p3End.x, p3End.y, finger.width * 0.65, isDorsal);
-
-    // Flexure creases if folded into fist
-    if (!isThumb && curl >= 0.7) {
-      this.ctx.strokeStyle = '#024e75';
-      this.ctx.lineWidth = 1.5;
-      this.ctx.beginPath();
-      this.ctx.moveTo(p1End.x - finger.width * 0.4, p1End.y);
-      this.ctx.lineTo(p1End.x + finger.width * 0.4, p1End.y);
-      this.ctx.moveTo(p2End.x - finger.width * 0.35, p2End.y);
-      this.ctx.lineTo(p2End.x + finger.width * 0.35, p2End.y);
-      this.ctx.stroke();
+  _loop(now) {
+    requestAnimationFrame((n) => this._loop(n));
+    if (document.hidden) { this._prev = 0; return; }
+    const dt = this._prev ? Math.min(now - this._prev, 50) : 16;
+    this._prev = now;
+    if (this.mode === 'live') {
+      this.animTime += dt / 1000;
+      this.t += dt * this.speed;
+      const tl = this.tl;
+      if (this.items.length && !this.done && this.t >= tl.dur) {
+        this.idx++;
+        if (this.idx < this.items.length) this._startItem();
+        else {
+          this.done = true; this.restAt = this.t + END_PAUSE * this.speed; this.currentSign = null;
+          const cb = this.onDone; this.onDone = null; this.items = [];
+          if (cb) cb();
+        }
+      } else if (this.done && tl !== this.restTl && this.t >= this.restAt) this._begin(this.restTl, REST_TRANS);
+      this._compute(this.tl, this.t);
     }
-
-    this.ctx.restore();
-    return fingerLandmarks;
-  }
-
-  // Draw High-Contrast 3D Anatomical Phalanx Cylinder Capsule
-  drawSegmentCapsule(x1, y1, x2, y2, w1, w2, isDorsal) {
-    this.ctx.save();
-    this.ctx.lineCap = 'round';
-    this.ctx.lineJoin = 'round';
-
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const len = Math.hypot(dx, dy) || 1;
-    const nx = -dy / len;
-    const ny = dx / len;
-
-    const r1 = w1 / 2;
-    const r2 = w2 / 2;
-
-    // 4 Corner coordinates of the tapered cylinder
-    const p1x = x1 + nx * r1, p1y = y1 + ny * r1;
-    const p2x = x2 + nx * r2, p2y = y2 + ny * r2;
-    const p3x = x2 - nx * r2, p3y = y2 - ny * r2;
-    const p4x = x1 - nx * r1, p4y = y1 - ny * r1;
-
-    // 1. High-Contrast Outer Perimeter Outline
-    this.ctx.beginPath();
-    this.ctx.moveTo(p1x, p1y);
-    this.ctx.lineTo(p2x, p2y);
-    this.ctx.arc(x2, y2, r2, Math.atan2(ny, nx), Math.atan2(-ny, -nx), false);
-    this.ctx.lineTo(p4x, p4y);
-    this.ctx.arc(x1, y1, r1, Math.atan2(-ny, -nx), Math.atan2(ny, nx), false);
-    this.ctx.closePath();
-
-    this.ctx.strokeStyle = '#024e75';
-    this.ctx.lineWidth = 3.0;
-    this.ctx.shadowColor = 'rgba(56, 189, 248, 0.45)';
-    this.ctx.shadowBlur = 8;
-    this.ctx.stroke();
-
-    // 2. High-Contrast Gradient Fill
-    const segGrad = this.ctx.createLinearGradient(p1x, p1y, p4x, p4y);
-    if (isDorsal) {
-      segGrad.addColorStop(0.0, '#0284c7');
-      segGrad.addColorStop(0.2, '#38bdf8');
-      segGrad.addColorStop(0.5, '#e0f2fe'); // Bright specular ridge
-      segGrad.addColorStop(0.8, '#38bdf8');
-      segGrad.addColorStop(1.0, '#0369a1');
-    } else {
-      segGrad.addColorStop(0.0, '#0284c7');
-      segGrad.addColorStop(0.25, '#7dd3fc');
-      segGrad.addColorStop(0.5, '#ffffff'); // Radiant specular core
-      segGrad.addColorStop(0.75, '#38bdf8');
-      segGrad.addColorStop(1.0, '#026aa2');
-    }
-
-    this.ctx.fillStyle = segGrad;
-    this.ctx.fill();
-
-    // 3. Longitudinal Specular Highlight
-    this.ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
-    this.ctx.lineWidth = Math.max(1.5, w1 * 0.22);
-    this.ctx.beginPath();
-    this.ctx.moveTo(x1 + dx * 0.15, y1 + dy * 0.15);
-    this.ctx.lineTo(x1 + dx * 0.85, y1 + dy * 0.85);
-    this.ctx.stroke();
-
-    // 4. Knuckle Joint Ball Cap at Base
-    const jointGrad = this.ctx.createRadialGradient(x1, y1 - 1, 1, x1, y1, r1);
-    jointGrad.addColorStop(0, '#ffffff');
-    jointGrad.addColorStop(0.4, '#7dd3fc');
-    jointGrad.addColorStop(0.9, '#0284c7');
-    jointGrad.addColorStop(1, '#024e75');
-
-    this.ctx.fillStyle = jointGrad;
-    this.ctx.beginPath();
-    this.ctx.arc(x1, y1, r1 * 0.85, 0, Math.PI * 2);
-    this.ctx.fill();
-    this.ctx.strokeStyle = '#024e75';
-    this.ctx.lineWidth = 1.5;
-    this.ctx.stroke();
-
-    this.ctx.restore();
-  }
-
-  drawFingertipDetail(tipX, tipY, radius, isDorsal) {
-    this.ctx.save();
-    if (isDorsal) {
-      // Sleek Fingernail with High-Contrast White Lunula
-      this.ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
-      this.ctx.strokeStyle = '#024e75';
-      this.ctx.lineWidth = 1.2;
-      this.ctx.beginPath();
-      this.ctx.ellipse(tipX, tipY, radius * 0.75, radius * 0.95, 0, 0, Math.PI * 2);
-      this.ctx.fill();
-      this.ctx.stroke();
-    } else {
-      // Tactile Finger Pad Sensor Pulse
-      this.ctx.fillStyle = '#ffffff';
-      this.ctx.shadowColor = '#38bdf8';
-      this.ctx.shadowBlur = 8;
-      this.ctx.beginPath();
-      this.ctx.arc(tipX, tipY, radius * 0.55, 0, Math.PI * 2);
-      this.ctx.fill();
-    }
-    this.ctx.restore();
-  }
-
-  // Specialized Visual Mudras
-  drawMedicinePillHeld(side) {
-    this.ctx.save();
-    this.ctx.translate(side * 6, -16);
-    this.ctx.rotate((side * 25 * Math.PI) / 180);
-
-    // Glowing Pill Capsule
-    this.ctx.shadowColor = '#38bdf8';
-    this.ctx.shadowBlur = 14;
-
-    // Left half (Cyan)
-    this.ctx.fillStyle = '#0ea5e9';
-    this.ctx.strokeStyle = '#ffffff';
-    this.ctx.lineWidth = 1.5;
-    this.ctx.beginPath();
-    this.ctx.roundRect(-12, -6, 12, 12, [6, 0, 0, 6]);
-    this.ctx.fill();
-    this.ctx.stroke();
-
-    // Right half (Gold/Amber)
-    this.ctx.fillStyle = '#fbbf24';
-    this.ctx.beginPath();
-    this.ctx.roundRect(0, -6, 12, 12, [0, 6, 6, 0]);
-    this.ctx.fill();
-    this.ctx.stroke();
-
-    // Specular shine
-    this.ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
-    this.ctx.beginPath();
-    this.ctx.roundRect(-8, -3.5, 16, 3, 1.5);
-    this.ctx.fill();
-
-    this.ctx.restore();
-  }
-
-  drawSyringeApparatus(side) {
-    this.ctx.save();
-    this.ctx.translate(side * 18, -32);
-    this.ctx.rotate((side * -35 * Math.PI) / 180);
-
-    // Glass Barrel
-    this.ctx.fillStyle = 'rgba(56, 189, 248, 0.35)';
-    this.ctx.strokeStyle = '#38bdf8';
-    this.ctx.lineWidth = 2.0;
-    this.ctx.beginPath();
-    this.ctx.roundRect(-6, -26, 12, 30, 2);
-    this.ctx.fill();
-    this.ctx.stroke();
-
-    // Medicine Fluid
-    this.ctx.fillStyle = '#06b6d4';
-    this.ctx.beginPath();
-    this.ctx.roundRect(-4, -14, 8, 16, 1);
-    this.ctx.fill();
-
-    // Needle cannula
-    this.ctx.strokeStyle = '#ffffff';
-    this.ctx.lineWidth = 2.0;
-    this.ctx.beginPath();
-    this.ctx.moveTo(0, -26);
-    this.ctx.lineTo(0, -46);
-    this.ctx.stroke();
-
-    // Medicine droplet
-    this.ctx.fillStyle = '#38bdf8';
-    this.ctx.beginPath();
-    this.ctx.arc(0, -47, 3, 0, Math.PI * 2);
-    this.ctx.fill();
-
-    this.ctx.restore();
-  }
-
-  drawCardiacPulseRings(side) {
-    this.ctx.save();
-    const time = this.animTime * 0.005;
-    const r1 = 20 + (Math.sin(time) * 12 + 12);
-    const r2 = 35 + (Math.sin(time + 1) * 15 + 15);
-
-    this.ctx.strokeStyle = 'rgba(239, 68, 68, 0.7)';
-    this.ctx.lineWidth = 2.5;
-    this.ctx.beginPath();
-    this.ctx.arc(0, 0, r1, 0, Math.PI * 2);
-    this.ctx.stroke();
-
-    this.ctx.strokeStyle = 'rgba(245, 158, 11, 0.4)';
-    this.ctx.lineWidth = 1.8;
-    this.ctx.beginPath();
-    this.ctx.arc(0, 0, r2, 0, Math.PI * 2);
-    this.ctx.stroke();
-
-    this.ctx.restore();
-  }
-
-  drawPainTargetReticle(side) {
-    this.ctx.save();
-    const tipX = side * -18;
-    const tipY = -95;
-    const time = this.animTime * 0.006;
-    const r = 16 + Math.sin(time) * 4;
-
-    this.ctx.strokeStyle = '#38bdf8';
-    this.ctx.lineWidth = 2.0;
-    this.ctx.setLineDash([4, 4]);
-    this.ctx.beginPath();
-    this.ctx.arc(tipX, tipY, r, 0, Math.PI * 2);
-    this.ctx.stroke();
-    this.ctx.setLineDash([]);
-
-    // Crosshairs
-    this.ctx.strokeStyle = '#ffffff';
-    this.ctx.lineWidth = 1.8;
-    this.ctx.beginPath();
-    this.ctx.moveTo(tipX - r - 4, tipY);
-    this.ctx.lineTo(tipX + r + 4, tipY);
-    this.ctx.moveTo(tipX, tipY - r - 4);
-    this.ctx.lineTo(tipX, tipY + r + 4);
-    this.ctx.stroke();
-
-    this.ctx.restore();
-  }
-
-  drawThermalShimmerWaves(side) {
-    this.ctx.save();
-    const time = this.animTime * 0.004;
-    this.ctx.strokeStyle = '#f59e0b';
-    this.ctx.lineWidth = 2.2;
-    for (let i = 0; i < 3; i++) {
-      const yOffset = -50 - i * 16 - (time * 15 % 20);
-      const alpha = Math.max(0, 1 - i * 0.3);
-      this.ctx.strokeStyle = `rgba(245, 158, 11, ${alpha})`;
-      this.ctx.beginPath();
-      this.ctx.moveTo(-25, yOffset);
-      this.ctx.quadraticCurveTo(0, yOffset - 8, 25, yOffset);
-      this.ctx.stroke();
-    }
-    this.ctx.restore();
-  }
-
-  drawLandmarkOverlay(landmarks) {
-    this.ctx.save();
-    // Subtle MediaPipe-like conduit lines between landmarks
-    this.ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
-    this.ctx.lineWidth = 1;
-    this.ctx.beginPath();
-    landmarks.forEach((pt, i) => {
-      if (i === 0) this.ctx.moveTo(pt.x, pt.y);
-      else if (i % 4 === 1) {
-        this.ctx.moveTo(landmarks[0].x, landmarks[0].y);
-        this.ctx.lineTo(pt.x, pt.y);
-      } else {
-        this.ctx.lineTo(pt.x, pt.y);
-      }
-    });
-    this.ctx.stroke();
-
-    // Luminous Landmark Nodes
-    landmarks.forEach(pt => {
-      this.ctx.fillStyle = '#38bdf8';
-      this.ctx.beginPath();
-      this.ctx.arc(pt.x, pt.y, 1.8, 0, Math.PI * 2);
-      this.ctx.fill();
-    });
-    this.ctx.restore();
-  }
-
-  drawMotionArrow(arrow) {
-    this.ctx.save();
-    const { startX, startY, endX, endY, label } = arrow;
-    const dx = endX - startX;
-    const dy = endY - startY;
-    const angle = Math.atan2(dy, dx);
-    const len = Math.hypot(dx, dy);
-
-    this.ctx.strokeStyle = '#38bdf8';
-    this.ctx.fillStyle = '#38bdf8';
-    this.ctx.lineWidth = 2.5;
-
-    // Glowing motion path
-    this.ctx.beginPath();
-    this.ctx.moveTo(startX, startY);
-    this.ctx.lineTo(endX, endY);
-    this.ctx.stroke();
-
-    // Arrowhead
-    this.ctx.beginPath();
-    this.ctx.moveTo(endX, endY);
-    this.ctx.lineTo(endX - 10 * Math.cos(angle - Math.PI / 6), endY - 10 * Math.sin(angle - Math.PI / 6));
-    this.ctx.lineTo(endX - 10 * Math.cos(angle + Math.PI / 6), endY - 10 * Math.sin(angle + Math.PI / 6));
-    this.ctx.closePath();
-    this.ctx.fill();
-
-    if (label) {
-      this.ctx.font = '10px "Plus Jakarta Sans", sans-serif';
-      this.ctx.fillStyle = '#7dd3fc';
-      this.ctx.textAlign = 'center';
-      this.ctx.fillText(label, (startX + endX) / 2, (startY + endY) / 2 - 8);
-    }
-    this.ctx.restore();
-  }
-
-  drawInCanvasHud(w, h, s) {
-    this.ctx.save();
-
-    // Top Engine Badge
-    this.ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
-    this.ctx.strokeStyle = '#38bdf8';
-    this.ctx.lineWidth = 1.5;
-    this.ctx.beginPath();
-    this.ctx.roundRect(14, 12, 275, 28, 6);
-    this.ctx.fill();
-    this.ctx.stroke();
-
-    this.ctx.fillStyle = '#38bdf8';
-    this.ctx.font = 'bold 11.5px "Plus Jakarta Sans", sans-serif';
-    this.ctx.fillText('🖐️ TEXT-TO-HAND SIGN (TSL / ISL)', 24, 30);
-
-    // Active Sign & Handshape Metadata Pill
-    const pillW = Math.min(w - 28, 420);
-    const pillX = (w - pillW) / 2;
-    const pillY = h - 38;
-
-    this.ctx.fillStyle = 'rgba(15, 23, 42, 0.92)';
-    this.ctx.strokeStyle = '#0284c7';
-    this.ctx.lineWidth = 1.2;
-    this.ctx.beginPath();
-    this.ctx.roundRect(pillX, pillY, pillW, 28, 6);
-    this.ctx.fill();
-    this.ctx.stroke();
-
-    this.ctx.font = 'bold 11.5px "Plus Jakarta Sans", "Mukta Malar", sans-serif';
-    this.ctx.fillStyle = '#ffffff';
-    this.ctx.textAlign = 'center';
-
-    const labelText = this.currentSign
-      ? `🩺 ${this.currentSign.tamilName || ''} — கை: ${this.currentSign.handShape || 'Mudra'}`
-      : '🖐️ கை சைகை தயார் (Hand Sign Engine Ready)';
-    this.ctx.fillText(labelText, w / 2, pillY + 18);
-
-    this.ctx.restore();
-  }
-
-  // ==========================================================================
-  // COMPREHENSIVE TSL & ISL MEDICAL SIGN KEYFRAME CATALOG
-  // Guaranteed precise hand positions, realistic finger curls and trajectories
-  // ==========================================================================
-  getSignPoseKeyframes(signId) {
-    const def = this.getDefaultState();
-
-    switch (signId) {
-      // 1. CHEST PAIN (நெஞ்சு வலி - Cardiac / Heart Distress)
-      // Right hand tight FIST clutching over left cardiac zone, pulsing inward
-      case 'chest_pain':
-        return [
-          {
-            duration: 400,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: -30,
-                y: 10,
-                rotation: -15,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'fist',
-                curl: [1.0, 1.0, 1.0, 1.0, 1.0], // Firm clenched fist
-                spread: [15, 5, 0, -5, -15]
-              },
-              leftHand: {
-                visible: true,
-                x: -85,
-                y: 40,
-                rotation: 20,
-                scale: 0.9,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.3, 0.3, 0.3, 0.3, 0.3],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              motionType: 'pulse',
-              pulseGlow: 0.8,
-              motionArrow: { startX: 10, startY: 20, endX: -25, endY: 10, label: 'நெஞ்சு அழுத்தம் (Inward Clutch)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: -34,
-                y: 8,
-                rotation: -20,
-                scale: 1.2,
-                palmFacing: 'front',
-                pattern: 'fist',
-                curl: [1.0, 1.0, 1.0, 1.0, 1.0],
-                spread: [10, 5, 0, -5, -10]
-              },
-              leftHand: {
-                visible: true,
-                x: -80,
-                y: 45,
-                rotation: 25,
-                scale: 0.9,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.4, 0.4, 0.4, 0.4, 0.4],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              motionType: 'pulse',
-              pulseGlow: 1.0
-            }
-          }
-        ];
-
-      // 2. BREATHLESSNESS (மூச்சுத் திணறல் - Dual Open Palms Heaving Rapidly)
-      case 'breathlessness':
-        return [
-          {
-            duration: 350,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -60,
-                y: -30,
-                rotation: 12,
-                scale: 1.05,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [-32, -16, 0, 16, 32]
-              },
-              rightHand: {
-                visible: true,
-                x: 60,
-                y: -30,
-                rotation: -12,
-                scale: 1.05,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [32, 16, 0, -16, -32]
-              },
-              motionType: 'wave',
-              pulseGlow: 0.6,
-              motionArrow: { startX: 0, startY: 30, endX: 0, endY: -30, label: 'சுவாசம் மேலெழல் (Inhale)' }
-            }
-          },
-          {
-            duration: 350,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -55,
-                y: 35,
-                rotation: 10,
-                scale: 1.0,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-                spread: [-26, -12, 0, 12, 26]
-              },
-              rightHand: {
-                visible: true,
-                x: 55,
-                y: 35,
-                rotation: -10,
-                scale: 1.0,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-                spread: [26, 12, 0, -12, -26]
-              },
-              motionType: 'wave',
-              pulseGlow: 0.4
-            }
-          }
-        ];
-
-      // 3. FEVER (காய்ச்சல் - Dorsal Forehead Touch & Thermal Wave)
-      case 'fever':
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 10,
-                y: -60,
-                rotation: 35,
-                scale: 1.1,
-                palmFacing: 'back', // Dorsal touch on forehead
-                pattern: 'flat',
-                curl: [0.05, 0.05, 0.05, 0.05, 0.05],
-                spread: [15, 6, 0, -6, -15]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'pulse',
-              pulseGlow: 0.85,
-              motionArrow: { startX: 60, startY: -20, endX: 10, endY: -55, label: 'நெற்றி தொடுதல் (Forehead Check)' }
-            }
-          },
-          {
-            duration: 550,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 50,
-                y: 35,
-                rotation: -25,
-                scale: 1.05,
-                palmFacing: 'front', // Flip outward wave showing heat
-                pattern: 'open_palm',
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [30, 15, 0, -15, -30]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'wave',
-              pulseGlow: 0.7,
-              motionArrow: { startX: 10, startY: -50, endX: 50, endY: 30, label: 'வெப்ப அலை (Thermal Wave)' }
-            }
-          }
-        ];
-
-      // 4. HEADACHE (தலைவலி - Bilateral Temple Claws Pulsing)
-      case 'headache':
-        return [
-          {
-            duration: 400,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -95,
-                y: -50,
-                rotation: 55,
-                scale: 1.05,
-                palmFacing: 'front',
-                pattern: 'claw',
-                curl: [0.4, 0.45, 0.45, 0.45, 0.45], // Temple claws
-                spread: [-25, -12, 0, 12, 25]
-              },
-              rightHand: {
-                visible: true,
-                x: 95,
-                y: -50,
-                rotation: -55,
-                scale: 1.05,
-                palmFacing: 'front',
-                pattern: 'claw',
-                curl: [0.4, 0.45, 0.45, 0.45, 0.45],
-                spread: [25, 12, 0, -12, -25]
-              },
-              motionType: 'temple_pulse',
-              pulseGlow: 0.9,
-              motionArrow: { startX: -110, startY: -50, endX: -85, endY: -50, label: 'இரு பொட்டு அழுத்தம் (Bilateral Pulse)' }
-            }
-          },
-          {
-            duration: 450,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -85,
-                y: -48,
-                rotation: 60,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'claw',
-                curl: [0.55, 0.6, 0.6, 0.6, 0.6],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              rightHand: {
-                visible: true,
-                x: 85,
-                y: -48,
-                rotation: -60,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'claw',
-                curl: [0.55, 0.6, 0.6, 0.6, 0.6],
-                spread: [20, 10, 0, -10, -20]
-              },
-              motionType: 'temple_pulse',
-              pulseGlow: 1.0
-            }
-          }
-        ];
-
-      // 5. STOMACH PAIN (வயிற்று வலி - Abdominal Cramp Rotations)
-      case 'stomach_pain':
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -45,
-                y: 35,
-                rotation: 25,
-                scale: 1.05,
-                palmFacing: 'front',
-                pattern: 'claw',
-                curl: [0.5, 0.55, 0.55, 0.55, 0.55],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              rightHand: {
-                visible: true,
-                x: 45,
-                y: 35,
-                rotation: -25,
-                scale: 1.05,
-                palmFacing: 'front',
-                pattern: 'claw',
-                curl: [0.5, 0.55, 0.55, 0.55, 0.55],
-                spread: [20, 10, 0, -10, -20]
-              },
-              motionType: 'circle',
-              pulseGlow: 0.8,
-              motionArrow: { startX: -30, startY: 20, endX: 30, endY: 45, label: 'வயிற்று பிசைவு (Abdominal Rub)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -35,
-                y: 45,
-                rotation: 35,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'claw',
-                curl: [0.65, 0.7, 0.7, 0.7, 0.7],
-                spread: [-15, -8, 0, 8, 15]
-              },
-              rightHand: {
-                visible: true,
-                x: 35,
-                y: 45,
-                rotation: -35,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'claw',
-                curl: [0.65, 0.7, 0.7, 0.7, 0.7],
-                spread: [15, 8, 0, -8, -15]
-              },
-              motionType: 'circle',
-              pulseGlow: 0.95
-            }
-          }
-        ];
-
-      // 6. MEDICINE TABLET (மருந்து மாத்திரை - O-Shape Pinch to Open Palm Tray)
-      case 'medicine_tablet':
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -50,
-                y: 40,
-                rotation: 15,
-                scale: 1.0,
-                palmFacing: 'front', // Palm tray facing up
-                pattern: 'open_palm',
-                curl: [0.05, 0.05, 0.05, 0.05, 0.05],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              rightHand: {
-                visible: true,
-                x: 40,
-                y: -20,
-                rotation: -25,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'pinch', // O-pinch holding pill
-                curl: [0.45, 0.55, 0.85, 0.85, 0.85],
-                spread: [15, 5, -5, -12, -20]
-              },
-              motionType: 'pulse',
-              pulseGlow: 0.7,
-              motionArrow: { startX: 40, startY: -15, endX: -30, endY: 30, label: 'மாத்திரை வைத்தல் (Place Tablet)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -40,
-                y: 40,
-                rotation: 10,
-                scale: 1.05,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-                spread: [-22, -10, 0, 10, 22]
-              },
-              rightHand: {
-                visible: true,
-                x: -30,
-                y: 30,
-                rotation: -10,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'pinch',
-                curl: [0.55, 0.65, 0.9, 0.9, 0.9],
-                spread: [12, 4, -4, -10, -18]
-              },
-              motionType: 'pulse',
-              pulseGlow: 0.95
-            }
-          }
-        ];
-
-      // 7. INJECTION (ஊசி மருந்து - Syringe Injection Gesture into Forearm)
-      case 'injection':
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -55,
-                y: 40,
-                rotation: 45, // Forearm positioned horizontally
-                scale: 1.0,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.2, 0.2, 0.2, 0.2, 0.2],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              rightHand: {
-                visible: true,
-                x: 20,
-                y: -10,
-                rotation: -45,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'point', // Syringe needle pointing
-                curl: [0.1, 0.0, 0.8, 0.8, 0.8],
-                spread: [25, 0, -15, -20, -25]
-              },
-              motionType: 'injection',
-              pulseGlow: 0.8,
-              motionArrow: { startX: 20, startY: -5, endX: -35, endY: 35, label: 'ஊசி செலுத்துதல் (Inject)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -55,
-                y: 40,
-                rotation: 45,
-                scale: 1.0,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.2, 0.2, 0.2, 0.2, 0.2],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              rightHand: {
-                visible: true,
-                x: -35,
-                y: 32,
-                rotation: -50,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'fist', // Plunger pressed down
-                curl: [0.6, 0.1, 0.85, 0.85, 0.85],
-                spread: [20, 0, -15, -20, -25]
-              },
-              motionType: 'injection',
-              pulseGlow: 1.0
-            }
-          }
-        ];
-
-      // 8. THROAT PAIN (தொண்டை வலி - C-Claw Airway Clutch)
-      case 'throat_pain':
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 0,
-                y: -30,
-                rotation: 0,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'claw', // C-claw clutching throat
-                curl: [0.35, 0.45, 0.45, 0.45, 0.45],
-                spread: [20, 10, 0, -10, -20]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'pulse',
-              pulseGlow: 0.85,
-              motionArrow: { startX: 40, startY: 0, endX: 5, endY: -25, label: 'தொண்டை பிடிப்பு (Throat Clutch)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 0,
-                y: -28,
-                rotation: 0,
-                scale: 1.18,
-                palmFacing: 'front',
-                pattern: 'claw',
-                curl: [0.5, 0.6, 0.6, 0.6, 0.6],
-                spread: [18, 8, 0, -8, -18]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'pulse',
-              pulseGlow: 1.0
-            }
-          }
-        ];
-
-      // 9. DIZZINESS (மயக்கம் / தலைசுற்றல் - Orbiting Index Finger)
-      case 'dizziness':
-        return [
-          {
-            duration: 400,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 40,
-                y: -60,
-                rotation: -15,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'point',
-                curl: [0.8, 0.0, 0.85, 0.85, 0.85],
-                spread: [20, 0, -10, -15, -20]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'circle',
-              pulseGlow: 0.7,
-              motionArrow: { startX: -40, startY: -65, endX: 40, endY: -60, label: 'தலைசுற்றல் சுழற்சி (Orbit)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: -40,
-                y: -65,
-                rotation: 15,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'point',
-                curl: [0.8, 0.0, 0.85, 0.85, 0.85],
-                spread: [-20, 0, 10, 15, 20]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'circle',
-              pulseGlow: 0.85
-            }
-          }
-        ];
-
-      // 10. WHERE IS PAIN? (எங்கே வலிக்கிறது? - Forward Point to Inquiring Palm)
-      case 'where_is_pain':
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 35,
-                y: 0,
-                rotation: -10,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'point', // Pointing forward
-                curl: [0.8, 0.0, 0.85, 0.85, 0.85],
-                spread: [20, 0, -10, -15, -20]
-              },
-              leftHand: {
-                visible: true,
-                x: -60,
-                y: 25,
-                rotation: 15,
-                scale: 0.95,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.2, 0.2, 0.2, 0.2, 0.2],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              motionType: 'pulse',
-              pulseGlow: 0.7,
-              motionArrow: { startX: 0, startY: 20, endX: 35, endY: 0, label: 'எங்கே? (Where?)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 45,
-                y: 15,
-                rotation: 20,
-                scale: 1.12,
-                palmFacing: 'front', // Open inquiring palm
-                pattern: 'open_palm',
-                curl: [0.05, 0.05, 0.05, 0.05, 0.05],
-                spread: [25, 12, 0, -12, -25]
-              },
-              leftHand: {
-                visible: true,
-                x: -45,
-                y: 15,
-                rotation: -20,
-                scale: 1.12,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.05, 0.05, 0.05, 0.05, 0.05],
-                spread: [-25, -12, 0, 12, 25]
-              },
-              motionType: 'wave',
-              pulseGlow: 0.9
-            }
-          }
-        ];
-
-      // 11. EMERGENCY SOS (அவசர சிகிச்சை - Crossed Wrists International SOS)
-      case 'emergency_sos':
-        return [
-          {
-            duration: 400,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -15,
-                y: -10,
-                rotation: 40,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'fist',
-                curl: [1.0, 1.0, 1.0, 1.0, 1.0],
-                spread: [-15, -8, 0, 8, 15]
-              },
-              rightHand: {
-                visible: true,
-                x: 15,
-                y: -10,
-                rotation: -40,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'fist',
-                curl: [1.0, 1.0, 1.0, 1.0, 1.0],
-                spread: [15, 8, 0, -8, -15]
-              },
-              motionType: 'sos_cross',
-              pulseGlow: 1.0,
-              motionArrow: { startX: -50, startY: 20, endX: -15, endY: -10, label: 'SOS குறுக்கு சைகை (Crossed SOS)' }
-            }
-          },
-          {
-            duration: 450,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -20,
-                y: -15,
-                rotation: 45,
-                scale: 1.2,
-                palmFacing: 'front',
-                pattern: 'fist',
-                curl: [1.0, 1.0, 1.0, 1.0, 1.0],
-                spread: [-12, -6, 0, 6, 12]
-              },
-              rightHand: {
-                visible: true,
-                x: 20,
-                y: -15,
-                rotation: -45,
-                scale: 1.2,
-                palmFacing: 'front',
-                pattern: 'fist',
-                curl: [1.0, 1.0, 1.0, 1.0, 1.0],
-                spread: [12, 6, 0, -6, -12]
-              },
-              motionType: 'sos_cross',
-              pulseGlow: 1.0
-            }
-          }
-        ];
-
-      // 12. REST & WATER (ஓய்வு மற்றும் தண்ணீர் - Cupped Hand Water Drink + Calm Rest)
-      case 'rest_and_water':
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 15,
-                y: -45,
-                rotation: -25,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'cupped', // Cup holding water
-                curl: [0.35, 0.45, 0.45, 0.45, 0.45],
-                spread: [15, 6, 0, -6, -15]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'wave',
-              pulseGlow: 0.6,
-              motionArrow: { startX: 40, startY: 10, endX: 15, endY: -45, label: 'தண்ணீர் குடித்தல் (Drink Water)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -50,
-                y: 30,
-                rotation: 10,
-                scale: 1.05,
-                palmFacing: 'front',
-                pattern: 'flat', // Flat calm resting mudra
-                curl: [0.05, 0.05, 0.05, 0.05, 0.05],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              rightHand: {
-                visible: true,
-                x: 50,
-                y: 30,
-                rotation: -10,
-                scale: 1.05,
-                palmFacing: 'front',
-                pattern: 'flat',
-                curl: [0.05, 0.05, 0.05, 0.05, 0.05],
-                spread: [20, 10, 0, -10, -20]
-              },
-              motionType: 'wave',
-              pulseGlow: 0.8
-            }
-          }
-        ];
-
-      // 13. BREATHE DEEPLY (ஆழமாக மூச்சு விடுதல் - Dual Expanding & Contracting Thoracic Palms)
-      case 'breathe_deeply':
-        return [
-          {
-            duration: 550,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -75,
-                y: -15,
-                rotation: 18,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [-32, -16, 0, 16, 32]
-              },
-              rightHand: {
-                visible: true,
-                x: 75,
-                y: -15,
-                rotation: -18,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [32, 16, 0, -16, -32]
-              },
-              motionType: 'wave',
-              pulseGlow: 0.9,
-              motionArrow: { startX: -30, startY: 10, endX: -75, endY: -15, label: 'ஆழமாக உள்சுவாசம் (Inhale Deeply)' }
-            }
-          },
-          {
-            duration: 550,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -45,
-                y: 20,
-                rotation: 8,
-                scale: 1.05,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.15, 0.15, 0.15, 0.15, 0.15],
-                spread: [-24, -12, 0, 12, 24]
-              },
-              rightHand: {
-                visible: true,
-                x: 45,
-                y: 20,
-                rotation: -8,
-                scale: 1.05,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.15, 0.15, 0.15, 0.15, 0.15],
-                spread: [24, 12, 0, -12, -24]
-              },
-              motionType: 'wave',
-              pulseGlow: 0.6,
-              motionArrow: { startX: 75, startY: -15, endX: 45, endY: 20, label: 'மெதுவாக வெளிச்சுவாசம் (Exhale Slowly)' }
-            }
-          }
-        ];
-
-      // 14. OPEN MOUTH & SHOW TONGUE (வாய் திறந்து நாக்கு காட்டுதல் - Index Pointing to Mouth & Flat Palm)
-      case 'open_mouth_tongue':
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 20,
-                y: -65,
-                rotation: -25,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'point', // Pointing directly to oral cavity
-                curl: [0.85, 0.0, 0.9, 0.9, 0.9],
-                spread: [20, 0, -10, -15, -20]
-              },
-              leftHand: {
-                visible: true,
-                x: -55,
-                y: 20,
-                rotation: 12,
-                scale: 0.95,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              motionType: 'pulse',
-              pulseGlow: 0.8,
-              motionArrow: { startX: 60, startY: -20, endX: 20, endY: -65, label: 'வாய் திற (Open Mouth)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 0,
-                y: -45,
-                rotation: 0,
-                scale: 1.2,
-                palmFacing: 'front',
-                pattern: 'open_palm', // Flat tongue presentation
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [26, 12, 0, -12, -26]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'wave',
-              pulseGlow: 0.95,
-              motionArrow: { startX: 0, startY: -65, endX: 0, endY: -45, label: 'நாக்கு காட்டு (Show Tongue)' }
-            }
-          }
-        ];
-
-      // 15. COUGH (இருமல் - Closed Fist Covering Mouth with Rhythmic Vibration)
-      case 'cough':
-        return [
-          {
-            duration: 350,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 10,
-                y: -55,
-                rotation: -15,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'fist',
-                curl: [1.0, 1.0, 1.0, 1.0, 1.0],
-                spread: [12, 5, 0, -5, -12]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'pulse',
-              pulseGlow: 0.8,
-              motionArrow: { startX: 40, startY: -20, endX: 10, endY: -55, label: 'இருமல் (Cough Pulse)' }
-            }
-          },
-          {
-            duration: 350,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 18,
-                y: -50,
-                rotation: -10,
-                scale: 1.18,
-                palmFacing: 'front',
-                pattern: 'fist',
-                curl: [1.0, 1.0, 1.0, 1.0, 1.0],
-                spread: [10, 4, 0, -4, -10]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'pulse',
-              pulseGlow: 1.0
-            }
-          }
-        ];
-
-      // 16. VOMITING (வாந்தி - Dual Hands Cascading Downward in Clearing Arcs)
-      case 'vomiting':
-        return [
-          {
-            duration: 400,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -35,
-                y: -30,
-                rotation: -15,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'claw',
-                curl: [0.4, 0.5, 0.5, 0.5, 0.5],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              rightHand: {
-                visible: true,
-                x: 35,
-                y: -30,
-                rotation: 15,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'claw',
-                curl: [0.4, 0.5, 0.5, 0.5, 0.5],
-                spread: [20, 10, 0, -10, -20]
-              },
-              motionType: 'wave',
-              pulseGlow: 0.7,
-              motionArrow: { startX: 0, startY: -40, endX: 0, endY: 20, label: 'குமட்டல் & வாந்தி (Nausea / Vomiting)' }
-            }
-          },
-          {
-            duration: 450,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -55,
-                y: 40,
-                rotation: -35,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.05, 0.05, 0.05, 0.05, 0.05],
-                spread: [-25, -12, 0, 12, 25]
-              },
-              rightHand: {
-                visible: true,
-                x: 55,
-                y: 40,
-                rotation: 35,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.05, 0.05, 0.05, 0.05, 0.05],
-                spread: [25, 12, 0, -12, -25]
-              },
-              motionType: 'wave',
-              pulseGlow: 0.95
-            }
-          }
-        ];
-
-      // 17. BLOOD TEST (ரத்தப் பரிசோதனை - Forearm Presentation & Vein Needle Pointer)
-      case 'blood_test':
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -45,
-                y: 15,
-                rotation: 20,
-                scale: 1.1,
-                palmFacing: 'front', // Forearm resting
-                pattern: 'open_palm',
-                curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              rightHand: {
-                visible: true,
-                x: 40,
-                y: -30,
-                rotation: -35,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'point', // Pointing index approaching vein
-                curl: [0.85, 0.0, 0.9, 0.9, 0.9],
-                spread: [18, 0, -8, -12, -18]
-              },
-              motionType: 'pulse',
-              pulseGlow: 0.7,
-              motionArrow: { startX: 40, startY: -30, endX: -20, endY: 15, label: 'ரத்தம் எடுத்தல் (Blood Draw)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -40,
-                y: 15,
-                rotation: 15,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              rightHand: {
-                visible: true,
-                x: -15,
-                y: 18,
-                rotation: -15,
-                scale: 1.2,
-                palmFacing: 'front',
-                pattern: 'point', // Touching cubital vein
-                curl: [0.85, 0.0, 0.9, 0.9, 0.9],
-                spread: [18, 0, -8, -12, -18]
-              },
-              motionType: 'pulse',
-              pulseGlow: 1.0
-            }
-          }
-        ];
-
-      // 18. AFTER FOOD (சாப்பாட்டிற்கு பின் - Eating Mudra to Forward Cleared Palm)
-      case 'after_food':
-        return [
-          {
-            duration: 400,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 15,
-                y: -50,
-                rotation: -20,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'pinch', // Eating handshape near mouth
-                curl: [0.4, 0.5, 0.5, 0.5, 0.5],
-                spread: [15, 5, 0, -5, -15]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'pulse',
-              pulseGlow: 0.6,
-              motionArrow: { startX: 15, startY: -50, endX: 30, endY: 30, label: 'உணவு உண்ட பின் (Post-Meal)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 35,
-                y: 30,
-                rotation: 10,
-                scale: 1.2,
-                palmFacing: 'front',
-                pattern: 'open_palm', // Forward sweep representing "after/completed"
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [25, 12, 0, -12, -25]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'wave',
-              pulseGlow: 0.85
-            }
-          }
-        ];
-
-      // 19. BEFORE FOOD (உணவுக்கு முன் / வெறும் வயிற்றில் - Protective Boundary Pullback)
-      case 'before_food':
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 40,
-                y: 10,
-                rotation: 0,
-                scale: 1.2,
-                palmFacing: 'front',
-                pattern: 'open_palm', // Flat palm barrier "stop"
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [20, 10, 0, -10, -20]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'pulse',
-              pulseGlow: 0.7,
-              motionArrow: { startX: 40, startY: 10, endX: 10, endY: -30, label: 'உணவுக்கு முன் (Pre-Meal Barrier)' }
-            }
-          },
-          {
-            duration: 450,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 10,
-                y: -30,
-                rotation: -15,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-                spread: [15, 6, 0, -6, -15]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'wave',
-              pulseGlow: 0.85
-            }
-          }
-        ];
-
-      // 20. MORNING & NIGHT (காலை மற்றும் இரவு நேரம் - Horizon Arc)
-      case 'morning_afternoon_night':
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: -50,
-                y: 35,
-                rotation: 25,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [25, 12, 0, -12, -25]
-              },
-              leftHand: {
-                visible: true,
-                x: -50,
-                y: 45,
-                rotation: 0,
-                scale: 0.95,
-                palmFacing: 'front', // Horizon line
-                pattern: 'flat',
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [0, 0, 0, 0, 0]
-              },
-              motionType: 'wave',
-              pulseGlow: 0.75,
-              motionArrow: { startX: -50, startY: 35, endX: 50, endY: -35, label: 'காலை சூரிய உதயம் (Morning Horizon)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 50,
-                y: -35,
-                rotation: -25,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [25, 12, 0, -12, -25]
-              },
-              leftHand: {
-                visible: true,
-                x: 0,
-                y: 45,
-                rotation: 0,
-                scale: 0.95,
-                palmFacing: 'front',
-                pattern: 'flat',
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [0, 0, 0, 0, 0]
-              },
-              motionType: 'wave',
-              pulseGlow: 0.9
-            }
-          }
-        ];
-
-      // 21. HOW MANY DAYS? (எத்தனை நாட்கள்? - Sequential Counting Mudras)
-      case 'how_many_days':
-        return [
-          {
-            duration: 400,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 0,
-                y: 0,
-                rotation: 0,
-                scale: 1.25,
-                palmFacing: 'front',
-                pattern: 'point', // 1 finger (Index)
-                curl: [0.9, 0.0, 0.9, 0.9, 0.9],
-                spread: [18, 0, -8, -12, -18]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'pulse',
-              pulseGlow: 0.7,
-              motionArrow: { startX: -20, startY: 20, endX: 20, endY: -20, label: 'எத்தனை நாட்கள்? (How Many Days?)' }
-            }
-          },
-          {
-            duration: 450,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 0,
-                y: -10,
-                rotation: 0,
-                scale: 1.3,
-                palmFacing: 'front',
-                pattern: 'v_sign', // 2 fingers (Index + Middle V)
-                curl: [0.9, 0.0, 0.0, 0.9, 0.9],
-                spread: [18, -14, 14, -12, -18]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'pulse',
-              pulseGlow: 0.95
-            }
-          }
-        ];
-
-      // 22. EYE & EAR PAIN (கண் மற்றும் காது வலி - Cranial Points)
-      case 'eye_ear_pain':
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 20,
-                y: -65,
-                rotation: -20,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'point', // Pointing to eye
-                curl: [0.85, 0.0, 0.9, 0.9, 0.9],
-                spread: [18, 0, -8, -12, -18]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'pulse',
-              pulseGlow: 0.8,
-              motionArrow: { startX: 20, startY: -65, endX: 65, endY: -50, label: 'கண் & காது (Eye to Ear)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 65,
-                y: -50,
-                rotation: -35,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'claw', // Clamping ear
-                curl: [0.4, 0.5, 0.5, 0.5, 0.5],
-                spread: [18, 8, 0, -8, -18]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'pulse',
-              pulseGlow: 0.95
-            }
-          }
-        ];
-
-      // 23. ALLERGY (தோல் ஒவ்வாமை / அரிப்பு - Forearm Scratching Mudra)
-      case 'allergy':
-        return [
-          {
-            duration: 400,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -45,
-                y: 20,
-                rotation: 15,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              rightHand: {
-                visible: true,
-                x: -30,
-                y: 10,
-                rotation: -25,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'claw', // Scratching claw
-                curl: [0.5, 0.6, 0.6, 0.6, 0.6],
-                spread: [15, 6, 0, -6, -15]
-              },
-              motionType: 'pulse',
-              pulseGlow: 0.75,
-              motionArrow: { startX: -30, startY: 10, endX: -45, endY: 30, label: 'தோல் அரிப்பு (Skin Scratch)' }
-            }
-          },
-          {
-            duration: 450,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -45,
-                y: 20,
-                rotation: 15,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-                spread: [-20, -10, 0, 10, 20]
-              },
-              rightHand: {
-                visible: true,
-                x: -45,
-                y: 30,
-                rotation: -30,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'claw',
-                curl: [0.6, 0.7, 0.7, 0.7, 0.7],
-                spread: [12, 5, 0, -5, -12]
-              },
-              motionType: 'pulse',
-              pulseGlow: 0.95
-            }
-          }
-        ];
-
-      // 24. FRACTURE (எலும்பு முறிவு - Dual Fingers Snapping Break)
-      case 'fracture':
-        return [
-          {
-            duration: 400,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -20,
-                y: 10,
-                rotation: 0,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'flat', // Bone aligned
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [-15, -8, 0, 8, 15]
-              },
-              rightHand: {
-                visible: true,
-                x: 20,
-                y: 10,
-                rotation: 0,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'flat', // Bone aligned
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [15, 8, 0, -8, -15]
-              },
-              motionType: 'pulse',
-              pulseGlow: 0.7,
-              motionArrow: { startX: -20, startY: 10, endX: -45, endY: -15, label: 'முறிவு (Sharp Break)' }
-            }
-          },
-          {
-            duration: 450,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -45,
-                y: -15,
-                rotation: 35,
-                scale: 1.2,
-                palmFacing: 'front',
-                pattern: 'flat', // Snapped apart
-                curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-                spread: [-15, -8, 0, 8, 15]
-              },
-              rightHand: {
-                visible: true,
-                x: 45,
-                y: -15,
-                rotation: -35,
-                scale: 1.2,
-                palmFacing: 'front',
-                pattern: 'flat', // Snapped apart
-                curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-                spread: [15, 8, 0, -8, -15]
-              },
-              motionType: 'pulse',
-              pulseGlow: 1.0
-            }
-          }
-        ];
-
-      // 25. BLEEDING (ரத்தப்போக்கு - Descending Fluid Dripping Flow)
-      case 'bleeding':
-        return [
-          {
-            duration: 400,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 25,
-                y: -25,
-                rotation: -10,
-                scale: 1.2,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.1, 0.2, 0.3, 0.4, 0.5],
-                spread: [20, 10, 0, -10, -20]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'wave',
-              pulseGlow: 0.75,
-              motionArrow: { startX: 25, startY: -25, endX: 25, endY: 35, label: 'ரத்தப்போக்கு வழிதல் (Blood Flow)' }
-            }
-          },
-          {
-            duration: 450,
-            state: {
-              ...def,
-              rightHand: {
-                visible: true,
-                x: 25,
-                y: 35,
-                rotation: 10,
-                scale: 1.2,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.2, 0.3, 0.4, 0.5, 0.6],
-                spread: [22, 10, 0, -10, -22]
-              },
-              leftHand: { visible: false, x: -80, y: 30, rotation: 0, scale: 0.8, palmFacing: 'front', pattern: 'open_palm', curl: [0.2, 0.2, 0.2, 0.2, 0.2], spread: [0, 0, 0, 0, 0] },
-              motionType: 'wave',
-              pulseGlow: 0.95
-            }
-          }
-        ];
-
-      // 26. SHOW PRESCRIPTION (மருத்துவர் மருந்துச் சீட்டு - Dual Palms Open Document Frame)
-      case 'show_prescription':
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -55,
-                y: 5,
-                rotation: 20,
-                scale: 1.15,
-                palmFacing: 'front', // Holding prescription sheet
-                pattern: 'open_palm',
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [-25, -12, 0, 12, 25]
-              },
-              rightHand: {
-                visible: true,
-                x: 55,
-                y: 5,
-                rotation: -20,
-                scale: 1.15,
-                palmFacing: 'front', // Holding prescription sheet
-                pattern: 'open_palm',
-                curl: [0.0, 0.0, 0.0, 0.0, 0.0],
-                spread: [25, 12, 0, -12, -25]
-              },
-              motionType: 'wave',
-              pulseGlow: 0.85,
-              motionArrow: { startX: 0, startY: 30, endX: 0, endY: -10, label: 'மருந்துச் சீட்டு (Prescription)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -50,
-                y: -5,
-                rotation: 15,
-                scale: 1.2,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.05, 0.05, 0.05, 0.05, 0.05],
-                spread: [-26, -12, 0, 12, 26]
-              },
-              rightHand: {
-                visible: true,
-                x: 50,
-                y: -5,
-                rotation: -15,
-                scale: 1.2,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.05, 0.05, 0.05, 0.05, 0.05],
-                spread: [26, 12, 0, -12, -26]
-              },
-              motionType: 'wave',
-              pulseGlow: 1.0
-            }
-          }
-        ];
-
-      // GENERAL DEFAULT FALLBACK (Polite TSL / ISL Two-Handed Affirmative Gesture)
-      default:
-        return [
-          {
-            duration: 450,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -70,
-                y: 0,
-                rotation: 15,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.05, 0.05, 0.05, 0.05, 0.05],
-                spread: [-25, -12, 0, 12, 25]
-              },
-              rightHand: {
-                visible: true,
-                x: 70,
-                y: 0,
-                rotation: -15,
-                scale: 1.1,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.05, 0.05, 0.05, 0.05, 0.05],
-                spread: [25, 12, 0, -12, -25]
-              },
-              motionType: 'wave',
-              pulseGlow: 0.75,
-              motionArrow: { startX: 0, startY: 40, endX: 0, endY: 0, label: 'TSL சைகை (Signing)' }
-            }
-          },
-          {
-            duration: 500,
-            state: {
-              ...def,
-              leftHand: {
-                visible: true,
-                x: -60,
-                y: -10,
-                rotation: 20,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-                spread: [-28, -14, 0, 14, 28]
-              },
-              rightHand: {
-                visible: true,
-                x: 60,
-                y: -10,
-                rotation: -20,
-                scale: 1.15,
-                palmFacing: 'front',
-                pattern: 'open_palm',
-                curl: [0.1, 0.1, 0.1, 0.1, 0.1],
-                spread: [28, 14, 0, -14, -28]
-              },
-              motionType: 'wave',
-              pulseGlow: 0.9
-            }
-          }
-        ];
-    }
+    this._cam(false);
+    this.gl.render(this.scene, this.camera);
   }
 }

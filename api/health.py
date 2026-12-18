@@ -1,6 +1,11 @@
 from http.server import BaseHTTPRequestHandler
 import json
+import os
+import sys
 import time
+
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+from stt_core import stt_key
 
 class handler(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
@@ -16,6 +21,7 @@ class handler(BaseHTTPRequestHandler):
             "service": "Maruthuva TSL (மருத்துவ TSL) Medical AI Bridge",
             "version": "1.0.0",
             "platform": "Vercel Serverless Edge",
+            "stt": bool(stt_key()),
             "timestamp": time.time()
         }
         self.send_response(200)

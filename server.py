@@ -28,6 +28,7 @@ _load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
 
 from tts_orchestrator import TTSFailoverRouter, build_http_response
 from translate_core import translate, is_blocked_path
+from stt_core import MAX_AUDIO_BYTES, transcribe, stt_key
 
 HOST = os.environ.get('HOST', '127.0.0.1')
 PORT = int(os.environ.get('PORT', 3000))
@@ -79,6 +80,18 @@ class HighAvailabilityHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
             raise BodyTooLarge()
         return json.loads(self.rfile.read(length).decode('utf-8'))
 
+    def _stt(self, query):
+        try:
+            length = int(self.headers.get('Content-Length', 0))
+        except ValueError:
+            length = -1
+        if not 0 < length <= MAX_AUDIO_BYTES:
+            self.close_connection = True  # unread body would corrupt keep-alive framing
+            return self._json(413, {"success": False, "error": "too_large"})
+        lang = urllib.parse.parse_qs(query).get('lang', [''])[0]
+        status, body = transcribe(self.rfile.read(length), self.headers.get('Content-Type'), lang)
+        return self._json(status, body)
+
     def do_OPTIONS(self):
         self.send_response(200)
         self.end_headers()
@@ -99,13 +112,17 @@ class HighAvailabilityHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
                 "platform": "Local Server",
                 "circuit_breaker": router.circuit_breaker.get_status()["state"],
                 "cached_items": router.cache.stats()["cached_items"],
+                "stt": bool(stt_key()),
             })
         if clean_path == '/api/tts/metrics':
             return self._json(200, {"cache": router.cache.stats(), "circuit_breaker": router.circuit_breaker.get_status()})
         super().do_GET()
 
     def do_POST(self):
-        clean_path = urllib.parse.urlparse(self.path).path.rstrip('/')
+        parsed = urllib.parse.urlparse(self.path)
+        clean_path = parsed.path.rstrip('/')
+        if clean_path == '/api/stt':
+            return self._stt(parsed.query)
         if clean_path not in ('/api/tts/synthesize', '/api/translate'):
             return self._json(404, {"error": f"Endpoint not found: {clean_path}"})
         try:

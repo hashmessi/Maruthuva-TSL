@@ -27,6 +27,9 @@ export class SpeechAudioService {
     this.recognition = null;
     this.isListening = false;
     this.recognitionLanguage = 'ta-IN';
+    this.sttAvailable = false; // server STT (Sarvam) configured; else browser recognition
+    this.rec = null; // active server-STT recording: { recorder, stream, timer, stopRequested }
+    fetch('/api/health').then((r) => r.json()).then((h) => { this.sttAvailable = h && h.stt === true; }).catch(() => {});
 
     this.initVoices();
     this.initSpeechRecognition();
@@ -458,6 +461,9 @@ export class SpeechAudioService {
 
   // Start Doctor Speech-to-Text
   startListening(language = 'ta-IN', onResultCallback, onEndCallback, onErrorCallback) {
+    if (this.sttAvailable && window.MediaRecorder && navigator.mediaDevices?.getUserMedia) {
+      return this._startServerStt(language, onResultCallback, onEndCallback, onErrorCallback);
+    }
     // Re-initialize recognition instance to clear any stalled internal states
     this.initSpeechRecognition();
 
@@ -526,7 +532,55 @@ export class SpeechAudioService {
     }
   }
 
+  // Record up to 15 s (or until stopListening), POST the audio to /api/stt, always release the mic.
+  _startServerStt(language, onResult, onEnd, onError) {
+    if (this.isListening) this.stopListening();
+    const rec = { recorder: null, stream: null, timer: null, stopRequested: false };
+    this.rec = rec;
+    this.isListening = true;
+    const release = () => {
+      clearTimeout(rec.timer);
+      rec.stream?.getTracks().forEach((t) => t.stop());
+      if (this.rec === rec) { this.rec = null; this.isListening = false; }
+    };
+    const fail = (code) => { release(); if (onError) onError(code); if (onEnd) onEnd(); };
+    navigator.mediaDevices.getUserMedia({ audio: true }).then((stream) => {
+      rec.stream = stream;
+      if (rec.stopRequested) return fail('no-speech');
+      const chunks = [];
+      const recorder = new MediaRecorder(stream);
+      rec.recorder = recorder;
+      recorder.ondataavailable = (e) => { if (e.data && e.data.size) chunks.push(e.data); };
+      recorder.onerror = () => fail('stt_failed');
+      recorder.onstop = async () => {
+        release();
+        if (!chunks.length) { if (onError) onError('no-speech'); if (onEnd) onEnd(); return; }
+        try {
+          const type = (recorder.mimeType || 'audio/webm').split(';')[0];
+          const resp = await fetch(`/api/stt?lang=${encodeURIComponent(language)}`, {
+            method: 'POST', headers: { 'Content-Type': type }, body: new Blob(chunks, { type })
+          });
+          const data = resp.ok ? await resp.json() : null;
+          if (!data || data.success !== true) throw new Error('stt_failed');
+          if (!data.transcript) { if (onError) onError('no-speech'); }
+          else if (onResult) onResult({ final: data.transcript, interim: '', isFinal: true });
+        } catch (e) {
+          if (onError) onError('stt_failed');
+        }
+        if (onEnd) onEnd();
+      };
+      recorder.start();
+      rec.timer = setTimeout(() => { if (recorder.state === 'recording') recorder.stop(); }, 15000);
+    }).catch((e) => fail(e && e.name === 'NotAllowedError' ? 'not-allowed' : 'stt_failed'));
+    return true;
+  }
+
   stopListening() {
+    if (this.rec) {
+      this.rec.stopRequested = true;
+      if (this.rec.recorder?.state === 'recording') this.rec.recorder.stop();
+      return;
+    }
     if (this.recognition) {
       try { // stop() (not abort()) so the last words still produce a final result
         this.recognition.stop();

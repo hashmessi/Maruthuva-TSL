@@ -8,6 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import tts_orchestrator as tts
 from translate_core import is_blocked_path, translate
+import stt_core
 
 TA = "எனக்கு தலைவலி இருக்கிறது."
 
@@ -104,6 +105,43 @@ class TtsTests(unittest.TestCase):
         self.assertEqual(body, {"success": False, "translatedText": "", "model": "mymemory"})
         _, hit = translate("Do you have fever?")
         self.assertEqual(hit["model"], "clinical_map")
+
+
+class SttTests(unittest.TestCase):
+    def test_no_key_503(self):
+        with mock.patch.dict(os.environ, {"SARVAM_API_KEY": ""}):
+            self.assertEqual(stt_core.transcribe(b"x", "audio/webm", "ta-IN"), (503, {"success": False, "error": "no_key"}))
+
+    def test_transcript_and_codec_params_stripped(self):
+        class Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def read(self): return '{"transcript": " வணக்கம் "}'.encode("utf-8")
+        with mock.patch.dict(os.environ, {"SARVAM_API_KEY": "k"}), \
+                mock.patch("urllib.request.urlopen", return_value=Resp()) as m:
+            status, body = stt_core.transcribe(b"audio", "audio/webm;codecs=opus", "ta-IN")
+        self.assertEqual((status, body), (200, {"success": True, "transcript": "வணக்கம்"}))
+        req = m.call_args.args[0]
+        self.assertEqual(req.get_header("Api-subscription-key"), "k")
+        self.assertIn(b'name="model"\r\n\r\nsaaras:v4', req.data)
+
+    def test_upstream_failure_502_no_leak(self):
+        with mock.patch.dict(os.environ, {"SARVAM_API_KEY": "k"}), \
+                mock.patch("urllib.request.urlopen", side_effect=OSError("secret upstream detail")):
+            status, body = stt_core.transcribe(b"audio", "audio/webm", "en-IN")
+        self.assertEqual((status, body), (502, {"success": False, "error": "stt_failed"}))
+
+    def test_over_2mb_413_via_server(self):
+        import http.client, threading
+        import server
+        with server.ThreadingServer(("127.0.0.1", 0), server.HighAvailabilityHTTPRequestHandler) as httpd:
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1])
+            # Declare the size only: the server refuses before reading, so sending 2 MB races the connection close.
+            c.request("POST", "/api/stt?lang=ta-IN", headers={"Content-Type": "audio/webm", "Content-Length": str(2 * 1024 * 1024 + 1)})
+            r = c.getresponse()
+            self.assertEqual(r.status, 413)
+            httpd.shutdown()
 
 
 class PathGuardTests(unittest.TestCase):
